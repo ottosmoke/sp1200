@@ -67,6 +67,7 @@ public:
     juce::String keyName() const;
     bool hasStem (int k) const { return stemHave[(size_t) k].load(); }
     double sampleBpm() const { return sbpmEff.load(); }            // the tempo the beat grid uses
+    mutable std::atomic<int> octIdx { 1 };
     double stretchBpm() const;                                      // the tempo used to stretch to the host: same, but with the octave chosen to keep the stretch small
     int nChops() const;
 

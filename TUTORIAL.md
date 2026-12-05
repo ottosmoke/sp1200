@@ -49,7 +49,7 @@ Not tested inside FL Studio itself yet - tell me what breaks.
 
 ## Tempo matching (v8)
 
-- **Auto octave match** (on by default, under the sync keys): the sample is stretched to the FL tempo using whichever of half / same / double of its detected BPM needs the least stretching. A 93 BPM loop in a 140 BPM project is played as 186 BPM (stretch 75%) instead of being slowed or sped by a huge factor.
+- **Auto octave match** (OFF by default now, under the sync keys; use the half / double keys for deliberate half-time or double-time): the sample is stretched to the FL tempo using whichever of half / same / double of its detected BPM needs the least stretching. A 93 BPM loop in a 140 BPM project is played as 186 BPM (stretch 75%) instead of being slowed or sped by a huge factor.
 - The label under it shows "Sample xx BPM > stretch yy %". Keep it between about 75% and 130% for clean quality.
 - The beat grid and chops still use the BPM shown in the BPM box (the one you edit with the half/double keys). Auto octave only changes the stretch.
 - The host tempo is read from FL automatically. If it says "BPM (manual)" the host gave no tempo, so set the BPM yourself.
@@ -58,3 +58,8 @@ Not tested inside FL Studio itself yet - tell me what breaks.
 
 - Samples now load about 5 dB quieter (peak -6 dBFS before the Gain knob) and the master has a soft knee, so stacked voices cannot hard-clip.
 - **Smooth playback** (on by default) interpolates between samples, which removes the harsh aliasing. Turn it off for the raw drop-sample SP-1200 grit. For the dirtiest sound use the Crunch notches (HOT, DIRTY, CRUSH).
+
+## Changing the FL tempo (v10)
+- Every chop now keeps its musical length: a one-beat chop stays one beat long at any project tempo (tested from 80 to 170 BPM).
+- Right after a tempo change the timing follows at once; the pitch is briefly shifted (tape style) for about a second until the new stretch is ready, then it snaps back to the original pitch.
+- Auto octave match is off by default. When it is on, it only switches to half or double speed when that is clearly better (more than about 28 % less stretching), so chops no longer jump to half-time while you move the tempo.

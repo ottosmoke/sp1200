@@ -25,7 +25,7 @@ static AudioProcessorValueTreeState::ParameterLayout makeLayout()
     B  ("mono", "Mono", false);
     B  ("nomem", "Bypass memory limit", false);
     B  ("keepstretch", "Keep pitch when stretching", true);
-    B  ("autooct", "Auto octave match", true);
+    B  ("autooct", "Auto octave match", false);
     B  ("smooth", "Smooth playback", true);
     Fl ("hostbpm", "Manual BPM (no host tempo)", 40.f, 240.f, 0.1f, 120.f);
     Fl ("sbpm", "Sample BPM", 40.f, 240.f, 0.01f, 120.f);
@@ -110,10 +110,15 @@ void SP1200Processor::parameterChanged (const String& id, float v)
 double SP1200Processor::stretchBpm() const
 {
     const double b = jmax (1.0, sbpmEff.load()), h = hostBpmA.load();
-    if (param ("autooct") < 0.5f || h < 20.0) return b;
-    double best = b, bd = 1e30;                                        // half, same or double speed: whichever needs the least stretching
-    for (double r : { 0.5, 1.0, 2.0 }) { const double c = b * r, d = std::abs (std::log (h / c)); if (d < bd - 1e-9) { bd = d; best = c; } }
-    return best;
+    static const double mult[3] = { 0.5, 1.0, 2.0 };
+    if (param ("autooct") < 0.5f || h < 20.0) { octIdx.store (1); return b; }
+    // half, same or double speed: whichever needs the least stretching, but only switch when the other one is clearly better,
+    // so the chops do not suddenly turn into half-time or double-time while the tempo is moved
+    double d[3]; for (int i = 0; i < 3; ++i) d[i] = std::abs (std::log (h / (b * mult[i])));
+    int cur = octIdx.load(), best = 0; for (int i = 1; i < 3; ++i) if (d[i] < d[best]) best = i;
+    if (best != cur && d[best] < d[cur] - 0.25) cur = best;
+    octIdx.store (cur);
+    return b * mult[cur];
 }
 
 double SP1200Processor::stretchTarget() const
@@ -145,7 +150,7 @@ void SP1200Processor::timerCallback()
     if (std::abs (want - have) > 0.003 * have)
     {
         if (std::abs (want - pendingS) > 1e-9) { pendingS = want; pendingAt = now; }
-        else if (now - pendingAt > 400) { pendingS = -1.0; post ("TIME-STRETCHING", [this] { buildAudio (false); }, false); }
+        else if (now - pendingAt > 250) { pendingS = -1.0; post ("TIME-STRETCHING", [this] { buildAudio (false); }, false); }
     }
     else pendingS = -1.0;
 }
@@ -623,8 +628,9 @@ void SP1200Processor::trigger (const Audio& a, int pad, float vel)
     bool useStr = false; double rate = T * Pg;                      // tape-style when 'keep pitch' is off
     if (keep)
     {
-        rate = Pg;                                                  // pitch stays right even while a new stretch is still rendering
-        if (a.S != 1.0 && std::abs (a.S - Skey) <= 0.003 * Skey && ! a.str[(size_t) st].empty()) useStr = true;
+        if (a.S != 1.0 && std::abs (a.S - Skey) <= 0.003 * Skey && ! a.str[(size_t) st].empty()) { useStr = true; rate = Pg; }
+        else if (std::abs (Skey - a.S) > 0.003 * Skey) rate = Skey * Pg;   // new tempo, stretch still rendering: keep the TIMING right for now (pitch follows once it is ready)
+        else rate = Pg;
     }
     const auto& buf = useStr ? a.str[(size_t) st] : a.conv->buf[(size_t) st];
     if (buf.size() < 8) return;
