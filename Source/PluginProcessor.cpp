@@ -17,6 +17,8 @@ static AudioProcessorValueTreeState::ParameterLayout makeLayout()
     B  ("crunch", "12-bit 26.04kHz", true);
     Fl ("crunchamt", "Crunch", 0.f, 1.f, 0.25f, 0.25f);        // five notches; 0.25 = the real SP-1200
     Fl ("noise", "Noise floor", 0.f, 1.f, 0.001f, 0.45f);
+    Fl ("attack", "Attack", 0.f, 1.f, 0.001f, 0.f);
+    Fl ("release", "Release", 0.f, 1.f, 0.001f, 0.f);
     Fl ("gain", "Input gain", 0.f, 2.f, 0.01f, 1.f);
     Fl ("level", "Mix volume", 0.f, 1.5f, 0.01f, 1.f);
     Ch ("playmode", "Play mode", { "Trigger", "Gate", "One-shot" }, 0);
@@ -306,15 +308,18 @@ void SP1200Processor::computePeaks()
 void SP1200Processor::buildAudio (bool redoConv)
 {
     if (src[0].empty()) return;
+    const bool crunch = param ("crunch") > 0.5f;
+    const float cr = param ("crunchamt");
+    // auto input level: the loudest peak of the full mix lands at -1 dBFS before the Gain knob, like setting the input gain on the real machine
+    float peak = 1.0e-6f; for (float v : src[0]) peak = jmax (peak, std::abs (v));
+    const float g = param ("gain") * 0.89f / peak;
     if (redoConv || convCache == nullptr)
     {
         setBusyText ("12-BIT CONVERSION");
-        auto c = std::make_shared<Conv>();
-        const bool crunch = param ("crunch") > 0.5f;
-        const float cr = param ("crunchamt"), g = param ("gain");
+        auto cc = std::make_shared<Conv>();
         for (size_t k = 0; k < (size_t) kStems; ++k)
-            if (! src[k].empty()) c->buf[k] = sp::convert (src[k], srcSR, crunch, cr, g, kSR);
-        convCache = c;
+            if (! src[k].empty()) cc->buf[k] = sp::convert (src[k], srcSR, crunch, cr, g, kSR);
+        convCache = cc;
     }
     const double S = stretchTarget();
     auto a = std::make_shared<Audio>();
@@ -322,8 +327,9 @@ void SP1200Processor::buildAudio (bool redoConv)
     if (S != 1.0)
     {
         setBusyText ("TIME-STRETCHING");
+        // stretch the source first and then run it through the converter, so the 12-bit capture happens after the stretch
         for (size_t k = 0; k < (size_t) kStems; ++k)
-            if (! convCache->buf[k].empty()) a->str[k] = sp::wsola (convCache->buf[k], S);
+            if (! src[k].empty()) a->str[k] = sp::convert (sp::wsola (src[k], S, srcSR), srcSR, crunch, cr, g, kSR);
     }
     publish (a);
 }
@@ -580,6 +586,7 @@ void SP1200Processor::trigger (const Audio& a, int pad, float vel)
     nv.step = rate * kSR / outSR;
     nv.gain = vel * padLevel[(size_t) pad].load() * 1.25f * param ("level") * 0.8f;
     nv.noiseAmp = (float) std::pow (10.0, (-90.0 + 40.0 * (double) param ("noise")) / 20.0) * 0.5f;
+    { const double ax = (double) param ("attack"); const double ms = 400.0 * ax * ax; if (ms > 0.3) { nv.atk = 0.f; nv.atkStep = (float) (1.0 / (ms * 0.001 * outSR)); } }
     nv.age = ++counter;
     const double dec = padDecay[(size_t) pad].load();
     if (dec < 0.995)
@@ -598,31 +605,27 @@ void SP1200Processor::releasePad (int pad)
 {
     if ((int) param ("playmode") == 2) return;                      // one-shot plays to the end
     for (auto& v : voices)
-        if (v.on && v.pad == pad && ! v.rel) { v.rel = true; v.relGain = 1.f; v.relStep = (float) (1.0 / (0.008 * outSR)); }
+        if (v.on && v.pad == pad && ! v.rel) { v.rel = true; v.relGain = 1.f; v.relStep = (float) (1.0 / ((0.008 + 1.5 * (double) param ("release") * (double) param ("release")) * outSR)); }
 }
 
 void SP1200Processor::renderVoices (const Audio& a, AudioBuffer<float>& b, int from, int to)
 {
     float* L = b.getWritePointer (0);
     float* R = b.getNumChannels() > 1 ? b.getWritePointer (1) : L;
-    const float lpA = 1.0f - std::exp (-2.0f * MathConstants<float>::pi * 11000.0f / (float) outSR);   // output filter
     for (auto& v : voices)
     {
         if (! v.on) continue;
         const auto& pr = v.useStr ? a.str[(size_t) v.stem] : a.conv->buf[(size_t) v.stem];
         if (pr.size() < 8) { v.on = false; continue; }
+        const size_t last = pr.size() - 1;
         for (int i = from; i < to; ++i)
         {
             if (v.pos >= v.end) { v.on = false; break; }
-            const size_t ip = (size_t) v.pos; const float fr = (float) (v.pos - (double) ip);
-            const size_t last = pr.size() - 1;
-            const float y0 = pr[ip > 0 ? ip - 1 : 0], y1 = pr[ip], y2 = pr[jmin (ip + 1, last)], y3 = pr[jmin (ip + 2, last)];
-            const float c1 = 0.5f * (y2 - y0), c2 = y0 - 2.5f * y1 + 2.f * y2 - 0.5f * y3, c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-            const float smp = ((c3 * fr + c2) * fr + c1) * fr + y1;                                  // 4-point Hermite
-            v.lp1 += lpA * (smp - v.lp1); v.lp2 += lpA * (v.lp1 - v.lp2);
+            const float smp = pr[jmin ((size_t) v.pos, last)];                                       // drop-sample playback, no reconstruction filter (like the real machine)
             rng = rng * 1664525u + 1013904223u;
             const float nz = ((float) (rng >> 8) / 8388608.f - 1.f) * v.noiseAmp;
-            float o = (v.lp2 * v.gain + nz * v.gain) * v.env * (float) std::min (1.0, (v.end - v.pos) / 104.0);
+            float o = (smp * v.gain + nz * v.gain) * v.env * (float) std::min (1.0, (v.end - v.pos) / 104.0);
+            if (v.atk < 1.f) { v.atk = jmin (1.f, v.atk + v.atkStep); o *= v.atk; }
             v.env *= v.dcoef;
             if (v.rel) { v.relGain -= v.relStep; if (v.relGain <= 0.f) { v.on = false; break; } o *= v.relGain; }
             L[i] += o; R[i] += o; v.pos += v.step;
@@ -639,10 +642,11 @@ void SP1200Processor::processBlock (AudioBuffer<float>& buf, MidiBuffer& midi)
     { const SpinLock::ScopedLockType sl (audioLock); a = audio; }
     if (a.get() != lastAudio) { for (auto& v : voices) v.on = false; lastAudio = a.get(); }
 
-    double hb = param ("hostbpm");
+    double hb = param ("hostbpm"); bool fromHost = false;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
-            if (auto b = pos->getBpm()) if (*b > 20.0 && *b < 999.0) hb = *b;
+            if (auto b = pos->getBpm()) if (*b > 20.0 && *b < 999.0) { hb = *b; fromHost = true; }
+    hostHasBpm.store (fromHost);
     hostBpm = hb; hostBpmA.store (hb);
 
     auto allOff = [this] { for (auto& v : voices) v.on = false; };

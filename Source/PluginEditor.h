@@ -474,7 +474,7 @@ public:
         }
 
         // ---------------------------------------------------------------- Sync
-        label ("BPM (no host)", 650, 170, 90, 21, 13.f);  bar (hostS, 742, 170, 108);
+        hostLabel = label ("BPM (manual)", 650, 170, 90, 21, 13.f);  bar (hostS, 742, 170, 108);
         label ("Sample BPM", 650, 198, 90, 21, 13.f);     bar (sbpmS, 742, 198, 108);
         {
             const juce::String t[3] = { U ("\xc3\xb7 2"), U ("\xc3\x97 2"), "DETECT" };
@@ -556,8 +556,16 @@ public:
         smallKey[1]->onClick = [this] { proc.selPad.store ((sel + 31) % 32); };
         smallKey[2]->onClick = [this] { proc.selPad.store ((sel + 1) % 32); };
         smallKey[3]->onClick = [this] { stepKey (1); };
-        knob (levelS, 1195, 385);  knob (noiseS, 1375, 385);
-        label ("Mix Volume", 1155, 424, 80, 16, 12.f, juce::Justification::centred); label ("Noise Floor", 1335, 424, 80, 16, 12.f, juce::Justification::centred);
+        {
+            juce::Slider* ks[4] = { &levelS, &noiseS, &attackS, &releaseS };
+            const char* nm[4] = { "Mix Volume", "Noise Floor", "Attack", "Release" };
+            for (int i = 0; i < 4; ++i)
+            {
+                const int cx = 1168 + i * 78;
+                knob (*ks[i], cx, 385); ks[i]->setBounds (cx - 31, 385 - 31, 62, 62);
+                label (nm[i], cx - 40, 420, 80, 16, 12.f, juce::Justification::centred);
+            }
+        }
 
         for (int n = 1; n <= 10; ++n)
         {
@@ -592,6 +600,11 @@ public:
         crunchS.setDoubleClickReturnValue (true, 0.25);
         levelA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "level", levelS);
         noiseA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "noise", noiseS);
+        attackA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "attack", attackS);
+        releaseA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "release", releaseS);
+        attackS.textFromValueFunction = [] (double x) { return juce::String (400.0 * x * x, 0) + " ms attack"; };
+        releaseS.textFromValueFunction = [] (double x) { return juce::String (8.0 + 1500.0 * x * x, 0) + " ms release"; };
+        for (auto* s : { &attackS, &releaseS }) { s->setPopupDisplayEnabled (true, true, this); s->setDoubleClickReturnValue (true, 0.0); }
 
         setWantsKeyboardFocus (true);
         refreshFaders();
@@ -693,6 +706,7 @@ private:
         static const char* gd[] = { "Auto", "1/4 beat", "1/2 beat", "1 beat", "2 beats", "1 bar", "2 bars" };
         setText (progLabel[3], gd[juce::jlimit (0, 6, getChoice ("griddiv"))]);
         setText (progLabel[4], juce::String (proc.nChops()));
+        setText (hostLabel, proc.hostHasBpm.load() ? "BPM (FL tempo)" : "BPM (manual)"); hostS.setEnabled (! proc.hostHasBpm.load());
         setText (keyDisp, proc.keyName());
         setText (speedLabel, juce::String::formatted ("Speed %.1f %%", hb / juce::jmax (1.0, proc.sampleBpm()) * 100.0));
     }
@@ -709,8 +723,8 @@ private:
     std::deque<std::unique_ptr<sped::Led>> leds;
 
     Row monoRow, playRow, bitRow, keepRow, memRow, loadRow, sepRow, stemRow[5];
-    juce::Slider baseS, hostS, sbpmS, gainS, crunchS, levelS, noiseS;
-    juce::Label *keyDisp = nullptr, *speedLabel = nullptr, *progLabel[9] {};
+    juce::Slider baseS, hostS, sbpmS, gainS, crunchS, levelS, noiseS, attackS, releaseS;
+    juce::Label *hostLabel = nullptr, *keyDisp = nullptr, *speedLabel = nullptr, *progLabel[9] {};
     sped::KeyBtn *keyDn = nullptr, *keyUp = nullptr, *keyRs = nullptr, *findKey = nullptr, *progKey[9] {}, *modeKey = nullptr, *bankKey = nullptr,
                  *smallKey[4] {}, *clearKey = nullptr, *stopKey = nullptr, *audKey = nullptr;
     sped::Led *modeLed[3] {}, *bankLed[2] {};
@@ -723,7 +737,7 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
 
     std::unique_ptr<APVTS::ButtonAttachment> monoA, bitA, keepA, memA;
-    std::unique_ptr<APVTS::SliderAttachment> baseA, hostA, sbpmA, gainA, crunchA, levelA, noiseA;
+    std::unique_ptr<APVTS::SliderAttachment> baseA, hostA, sbpmA, gainA, crunchA, levelA, noiseA, attackA, releaseA;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SP1200Editor)
 };

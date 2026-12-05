@@ -382,10 +382,10 @@ inline Key detectKey (const std::vector<float>& m, double sr)
 }
 
 // ------------------------------------------------------------------ WSOLA time stretch (S > 1 = faster/shorter, pitch unchanged)
-inline std::vector<float> wsola (const std::vector<float>& x, double S)
+inline std::vector<float> wsola (const std::vector<float>& x, double S, double sr = 26040.0)
 {
     // waveform-similarity overlap-add; normalised cross-correlation over a +-128 sample search keeps tones clean and hits sharp
-    const int N = 1024, Hs = 256, D = 128, st = 2;
+    const int N = (int) std::lround (1024.0 * sr / 26040.0) & ~3, Hs = N / 4, D = (int) std::lround (128.0 * sr / 26040.0), st = sr > 30000.0 ? 3 : 2;
     std::vector<float> w ((size_t) N);
     for (int i = 0; i < N; ++i) w[(size_t) i] = 0.5f - 0.5f * (float) std::cos (2.0 * kPi * i / N);
     const size_t nOut = (size_t) ((double) x.size() / S);
@@ -421,44 +421,50 @@ inline std::vector<float> wsola (const std::vector<float>& x, double S)
 }
 
 // ------------------------------------------------------------------ SP-1200 style converter
-// input gain -> 6-pole input filter -> 26.04 kHz sampling -> 12-bit rounding.
-// cr (0..1) is the Crunch knob with notches at 0 / .25 / .5 / .75 / 1:
-//   0    CLEAN   : 16 bit, wide filter
-//   .25  SP-1200 : 12 bit, ~8.8 kHz filter, no saturation  (the default, the real machine)
-//   above: filter opens up (more aliasing), saturation and bit depth fall (down to ~6.5 bit at 1)
+// input level -> 4-pole input filter (10 kHz) -> drop-sample capture at 26.04 kHz (no interpolation, so it aliases like the
+// real machine) -> 12-bit linear rounding, hard converter clip.  cr (0..1) is the Crunch knob with notches at 0 / .25 / .5 / .75 / 1:
+//   0   CLEAN   : 16 bit, interpolated capture, a little dither
+//   .25 SP-1200 : 12 bit, drop-sample, no dither            (default, the real machine)
+//   above       : input drive up, filter opens, bit depth falls (down to ~6.5 bit at 1)
 inline std::vector<float> convert (const std::vector<float>& in, double sr, bool crunch, float cr, float inGain, double outSR = 26040.0)
 {
     std::vector<float> out;
     if (in.empty()) return out;
     cr = std::max (0.f, std::min (1.f, cr));
-    const double t = std::max (0.0, ((double) cr - 0.25) / 0.75);                       // 0 at the SP-1200 notch, 1 at full crunch
-    const double fc = std::min (cr <= 0.25f ? 11000.0 - 2200.0 * (double) cr / 0.25 : 8800.0 * (1.0 + 0.9 * t), 0.45 * sr);
-    const double bits = cr <= 0.25f ? 16.0 - 16.0 * (double) cr : 12.0 - 5.5 * t;
-    const float lv = (float) (std::pow (2.0, bits - 1.0) - 1.0);
-    const float sat = (float) t, dr = 1.f + 2.f * sat;
+    const double t = std::max (0.0, ((double) cr - 0.25) / 0.75);          // 0 at the SP-1200 notch, 1 at full crunch
+    const double u = cr < 0.25f ? 1.0 - (double) cr / 0.25 : 0.0;           // 1 at CLEAN, 0 at the SP-1200 notch
+    const double fc = std::min ((10000.0 + 2000.0 * u) * (1.0 + 0.25 * t), 0.45 * sr);
+    const double bits = u > 0.0 ? 12.0 + 4.0 * u : 12.0 - 5.5 * t;
+    const bool interp = cr < 0.125f;
+    const double drive = 1.0 + 2.0 * t, dither = 0.5 * u;
+    const float lv = (float) std::pow (2.0, bits - 1.0);
 
     struct Bq { double b0, b1, b2, a1, a2, z1 = 0, z2 = 0; double run (double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; } };
     auto mk = [&] (double Q) { const double w = 2.0 * kPi * fc / sr, c = std::cos (w), al = std::sin (w) / (2.0 * Q), a0 = 1.0 + al;
                                return Bq { (1.0 - c) / 2.0 / a0, (1.0 - c) / a0, (1.0 - c) / 2.0 / a0, -2.0 * c / a0, (1.0 - al) / a0 }; };
-    Bq f1 = mk (0.5176), f2 = mk (0.7071), f3 = mk (1.9319);                           // 6th-order Butterworth
-    const double step = sr / outSR;
+    Bq f1 = mk (0.5412), f2 = mk (1.3066);                                  // 4th-order Butterworth
+    const double step = sr / outSR, td = std::tanh (drive);
     out.assign ((size_t) ((double) in.size() / step), 0.f);
     uint32_t rs = 12345u;
     auto rnd = [&] { rs = rs * 1664525u + 1013904223u; return (float) (rs >> 8) / 8388608.f - 1.f; };
-    std::vector<float> fl (in.size());                                                 // filtered at the input rate
-    for (size_t i = 0; i < in.size(); ++i) fl[i] = (float) f3.run (f2.run (f1.run ((double) (in[i] * inGain))));
+    std::vector<float> fl (in.size());                                      // filtered at the input rate
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        double v = (double) in[i] * (double) inGain;
+        if (drive > 1.001) v = std::tanh (v * drive) / td;
+        fl[i] = (float) f2.run (f1.run (v));
+    }
     const size_t last = fl.size() - 1;
     for (size_t o = 0; o < out.size(); ++o)
     {
         const double pos = (double) o * step;
-        const size_t ip = (size_t) pos; const float fr = (float) (pos - (double) ip);
-        const float y0 = fl[ip > 0 ? ip - 1 : 0], y1 = fl[ip], y2 = fl[std::min (ip + 1, last)], y3 = fl[std::min (ip + 2, last)];
-        float x = ((( 0.5f * (y3 - y0) + 1.5f * (y1 - y2)) * fr + (y0 - 2.5f * y1 + 2.f * y2 - 0.5f * y3)) * fr + 0.5f * (y2 - y0)) * fr + y1;
+        const size_t ip = std::min ((size_t) pos, last);
+        float x = fl[ip];
+        if (interp) { const float fr = (float) (pos - (double) ip); x = fl[ip] * (1.f - fr) + fl[std::min (ip + 1, last)] * fr; }
         if (crunch)
         {
-            if (std::abs (x) > 0.85f) x = (x > 0.f ? 1.f : -1.f) * (0.85f + 0.15f * std::tanh ((std::abs (x) - 0.85f) / 0.15f));
-            if (sat > 0.f) x += sat * (std::tanh (x * dr) / std::tanh (dr) - x);
-            x = std::round (x * lv + 0.5f * (rnd() + rnd())) / (lv + 1.f);
+            const float q = std::round (x * lv + (float) dither * 0.5f * (rnd() + rnd()));
+            x = std::max (-lv, std::min (lv - 1.f, q)) / lv;
         }
         out[o] = x;
     }

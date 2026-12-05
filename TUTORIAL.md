@@ -20,6 +20,9 @@ Run page -> bottom "Artifacts" -> `SP1200-Chopper-VST3` (zip). Unzip, copy the `
 - Play from the MPK Mini: base note 36 = pad 1 (32 pads, banks A/B switch the 16 visible). The pressed chop lights up in the waveform.
 - Play mode: Trigger (plays on past the chop while held), Gate (slice only while held), One-shot (whole slice).
 - Tempo: follows FL; "Keep pitch" time-stretches without changing pitch. Use BPM /2 and x2 if detection is off. Key -/+ (or Up/Down arrows) transposes.
+- **Sound:** 12-bit linear, 26.04 kHz, drop-sample capture and playback with no reconstruction filter (as on the real machine), auto input level so loud songs do not clip.
+- **Attack / Release** knobs (Master Control): attack fades a chop in (0 to 400 ms), release sets how long it fades out after you let go of the pad (8 ms to 1.5 s). Double-click a knob to reset it.
+- **BPM label** says "BPM (FL tempo)" when FL is sending its tempo, otherwise "BPM (manual)".
 - **Crunch** knob has 5 notches: CLEAN (16 bit), **SP-1200 (default, the real machine: 12 bit)**, HOT, DIRTY, CRUSH. Double-click the knob to return to the SP-1200 notch. Noise Floor is very low by default.
 - **Tempo fixes:** under *Sync* there are big **÷2**, **×2** and **DETECT** keys for the sample BPM. If the last chop tool was Beat Chop, ÷2/×2 redo the chops straight away.
 - **Beat grid:** after loading, faint lines on the waveform show every beat the plugin found. **Shift+click** on a beat sets the downbeat (bar line, orange); Beat Chop then cuts on that bar. If the lines are off, try ÷2/×2 or DETECT.

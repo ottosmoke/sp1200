@@ -81,6 +81,7 @@ public:
     std::atomic<int> chopKind { 0 };                                // 1 find samples, 2 beat chop, 3 random
     static void logLine (const juce::String& t);
     std::atomic<double> hostBpmA { 120.0 };
+    std::atomic<bool> hostHasBpm { false };
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -92,7 +93,7 @@ private:
         bool on = false, rel = false, useStr = false;
         int pad = 0, stem = 0;
         double pos = 0, end = 0, step = 0, srcScale = 1;
-        float gain = 1, env = 1, noiseAmp = 0, dcoef = 1, relGain = 1, relStep = 0, lp1 = 0, lp2 = 0;
+        float gain = 1, env = 1, noiseAmp = 0, dcoef = 1, relGain = 1, relStep = 0, atk = 1, atkStep = 0;
         juce::uint32 age = 0;
     };
     struct Ev { int type = 0, pad = 0; float vel = 0; };
