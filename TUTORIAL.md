@@ -23,10 +23,15 @@ Run page -> bottom "Artifacts" -> `SP1200-Chopper-VST3` (zip). Unzip, copy the `
 - Crunch knob and Noise Floor: default is real-SP-1200 behaviour.
 - Several instances can be loaded and played together.
 
+- **Zoom the waveform:** mouse wheel zooms at the cursor, Shift+wheel (or right-drag / Alt-drag) pans, the bar under the waveform is a draggable overview, and the -, +, FIT buttons at its top right also zoom. Chops can be set and dragged while zoomed.
+
 ## 5. Stem separation (bass / vocals / drums / keys)
 The plugin does not contain an AI model. Two options:
 1. **FL Studio's own stem separator**: export stems, then drop the drums/bass/vocals/other files on the plugin (same length as the main sample). Pick them with the Drums/Bass/Vocals/Keys keys.
 2. **Separate stems** key: needs Python and Demucs installed once: `pip install demucs` (also needs ffmpeg). Then the key runs it for you (slow on CPU, minutes per song).
+
+## If something is wrong
+The plugin writes a log to `%TEMP%\SP1200_log.txt` (paste `%TEMP%` into Explorer). Send me its last lines. The LCD also shows the last MIDI note received (e.g. `N36`).
 
 ## Known limits
 Not tested inside FL Studio itself yet - tell me what breaks.

@@ -139,14 +139,25 @@ void SP1200Processor::timerCallback()
 // =====================================================================================================
 //  worker thread: loading, analysis, rendering
 // =====================================================================================================
+void SP1200Processor::logLine (const String& t)
+{
+    static CriticalSection cs; const ScopedLock sl (cs);
+    File::getSpecialLocation (File::tempDirectory).getChildFile ("SP1200_log.txt")
+        .appendText (Time::getCurrentTime().toString (false, true, true, true) + "  " + t + "\n");
+}
+
 void SP1200Processor::post (const String& text, std::function<void()> fn, bool spinner)
 {
     if (spinner) { ++busy; setBusyText (text); }
     ++jobs;
-    pool.addJob ([this, spinner, fn = std::move (fn)]
+    logLine ("start: " + text);
+    pool.addJob ([this, text, spinner, fn = std::move (fn)]
     {
+        const auto t0 = Time::getMillisecondCounter();
         try { fn(); }
-        catch (...) { setStatus ("ERROR - OUT OF MEMORY?"); }
+        catch (const std::exception& e) { setStatus ("ERROR - SEE SP1200_LOG.TXT"); logLine (String ("EXCEPTION in ") + text + ": " + e.what()); }
+        catch (...) { setStatus ("ERROR - SEE SP1200_LOG.TXT"); logLine ("EXCEPTION in " + text); }
+        logLine ("done: " + text + " (" + String ((int) (Time::getMillisecondCounter() - t0)) + " ms)");
         --jobs;
         if (spinner) --busy;
     });
@@ -203,7 +214,8 @@ void SP1200Processor::loadFileJob (const File& f)
 {
     double sr = 44100.0;
     auto m = readMono (f, sr);
-    if (m.empty()) { setStatus ("CANNOT READ FILE"); return; }
+    if (m.empty()) { setStatus ("CANNOT READ FILE"); logLine ("cannot read " + f.getFullPathName()); return; }
+    logLine (String ("read ") + f.getFullPathName() + " samples=" + String ((int64) m.size()) + " sr=" + String (sr));
     const double d = (double) m.size() / sr;
     const int kind = stemKindFromName (f.getFileName());
     if (kind > 0 && ! src[0].empty() && std::abs (d - srcDur) < 0.03 * srcDur)
@@ -311,6 +323,27 @@ void SP1200Processor::buildAudio (bool redoConv)
             if (! convCache->buf[k].empty()) a->str[k] = sp::wsola (convCache->buf[k], S);
     }
     publish (a);
+}
+
+std::vector<std::pair<float, float>> SP1200Processor::getPeaksRange (double t0, double t1, int cols) const
+{
+    std::vector<std::pair<float, float>> out ((size_t) jmax (1, cols), { 0.f, 0.f });
+    std::shared_ptr<const Audio> a;
+    { const SpinLock::ScopedLockType sl (audioLock); a = audio; }
+    if (a == nullptr || a->conv == nullptr || a->conv->buf[0].empty() || t1 <= t0) return out;
+    const auto& b = a->conv->buf[0];
+    const double spc = (t1 - t0) * kSR / (double) out.size();
+    for (size_t x = 0; x < out.size(); ++x)
+    {
+        const double fa = t0 * kSR + (double) x * spc, fb = fa + spc;
+        if (fb < 0.0 || fa >= (double) b.size()) continue;
+        const size_t ia = (size_t) jmax (0.0, fa), ib = jmin (b.size(), (size_t) jmax (0.0, fb) + 1);
+        const size_t st = jmax<size_t> (1, (ib - ia) / 48);
+        float mn = 0.f, mx = 0.f;
+        for (size_t i = ia; i < ib; i += st) { mn = jmin (mn, b[i]); mx = jmax (mx, b[i]); }
+        out[x] = { mn, mx };
+    }
+    return out;
 }
 
 void SP1200Processor::publish (std::shared_ptr<const Audio> a)
@@ -579,7 +612,7 @@ void SP1200Processor::processBlock (AudioBuffer<float>& buf, MidiBuffer& midi)
     double hb = param ("hostbpm");
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
-            if (auto b = pos->getBpm()) hb = *b;
+            if (auto b = pos->getBpm()) if (*b > 20.0 && *b < 999.0) hb = *b;
     hostBpm = hb; hostBpmA.store (hb);
 
     auto allOff = [this] { for (auto& v : voices) v.on = false; };
@@ -607,6 +640,7 @@ void SP1200Processor::processBlock (AudioBuffer<float>& buf, MidiBuffer& midi)
         pos = at;
         const auto msg = m.getMessage();
         if (msg.isAllNotesOff() || msg.isAllSoundOff()) { allOff(); continue; }
+        if (msg.isNoteOn()) lastNote.store (msg.getNoteNumber());
         const int pad = msg.getNoteNumber() - base;
         if (pad < 0 || pad >= kPads) continue;
         if (msg.isNoteOn()) on (pad, msg.getFloatVelocity());

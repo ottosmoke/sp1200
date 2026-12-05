@@ -58,6 +58,7 @@ public:
     juce::String getBusyText() const { const juce::ScopedLock sl (uiLock); return busyText; }
     juce::String getStatusText() const { const juce::ScopedLock sl (uiLock); return statusText; }
     int peaksVersion() const { return peaksVer.load(); }
+    std::vector<std::pair<float, float>> getPeaksRange (double t0, double t1, int cols) const;   // detailed peaks of the 12-bit audio
     std::vector<std::pair<float, float>> getPeaks() const { const juce::ScopedLock sl (uiLock); return peaks; }
     juce::String keyName() const;
     bool hasStem (int k) const { return stemHave[(size_t) k].load(); }
@@ -72,6 +73,8 @@ public:
     int voicePadAt (int v) const { return voicePad[(size_t) v].load(); }
     double voicePosAt (int v) const { return voicePos[(size_t) v].load(); }
     std::atomic<int> selPad { 0 };
+    std::atomic<int> lastNote { -1 };
+    static void logLine (const juce::String& t);
     std::atomic<double> hostBpmA { 120.0 };
 
     juce::AudioProcessorValueTreeState apvts;

@@ -161,6 +161,9 @@ public:
         g.setColour (juce::Colour (0xff0c0d0f)); g.fillRoundedRectangle (r, 4.f);
         g.setColour (juce::Colour (0xff202228)); g.fillRect (0.f, H * 0.5f, W, 1.f);
         const double dur = proc.duration();
+        clampView (dur);
+        const double v0 = vStart, vLen = vSpan > 0.0 ? vSpan : dur;
+        auto X = [&] (double t) { return (float) ((t - v0) / vLen) * W; };
         if (peaks.empty() || dur <= 0.0)
         {
             g.setColour (juce::Colours::white.withAlpha (0.45f)); g.setFont (F (18.f, false, 0.95f));
@@ -176,14 +179,23 @@ public:
                 const double s = proc.getChop (pad), pos = proc.voicePosAt (v);
                 if (s < 0) continue;
                 g.setColour (kLcd.withAlpha (0.28f));
-                g.fillRect ((float) (s / dur) * W, 0.f, juce::jmax (2.f, (float) ((pos - s) / dur) * W), H);
+                g.fillRect (X (s), 0.f, juce::jmax (2.f, (float) ((pos - s) / vLen) * W), H);
             }
             g.setColour (juce::Colour (0xff86a8a8));
-            const float n = (float) peaks.size();
-            for (int x = 0; x < (int) W; ++x)
+            if (vLen >= dur * 0.999)
             {
-                const auto& pk = peaks[(size_t) juce::jmin ((int) (x / W * n), (int) peaks.size() - 1)];
-                g.fillRect ((float) x, H * 0.5f - pk.second * H * 0.5f, 1.f, juce::jmax (1.f, (pk.second - pk.first) * H * 0.5f));
+                const float n = (float) peaks.size();
+                for (int x = 0; x < (int) W; ++x)
+                {
+                    const auto& pk = peaks[(size_t) juce::jmin ((int) (x / W * n), (int) peaks.size() - 1)];
+                    g.fillRect ((float) x, H * 0.5f - pk.second * H * 0.5f, 1.f, juce::jmax (1.f, (pk.second - pk.first) * H * 0.5f));
+                }
+            }
+            else
+            {
+                const auto pr = proc.getPeaksRange (v0, v0 + vLen, (int) W);
+                for (int x = 0; x < (int) pr.size(); ++x)
+                    g.fillRect ((float) x, H * 0.5f - pr[(size_t) x].second * H * 0.5f, 1.f, juce::jmax (1.f, (pr[(size_t) x].second - pr[(size_t) x].first) * H * 0.5f));
             }
             // chop markers
             std::array<bool, SP1200Processor::kPads> act {};
@@ -192,7 +204,8 @@ public:
             {
                 const double c = proc.getChop (i);
                 if (c < 0) continue;
-                const float x = (float) (c / dur) * W;
+                const float x = X (c);
+                if (x < -30.f || x > W + 2.f) continue;
                 const bool isSel = i == sel, isAct = act[(size_t) i], inBank = i / 16 == bank;
                 const juce::Colour col = isAct ? juce::Colours::white : isSel ? kBlue : inBank ? kLcd : juce::Colour (0xff6c6f75);
                 g.setColour (col); g.fillRect (x - (isAct ? 1.5f : isSel ? 1.f : 0.5f), 0.f, isAct ? 3.f : isSel ? 2.f : 1.f, H);
@@ -204,7 +217,21 @@ public:
             // play heads
             g.setColour (juce::Colours::white);
             for (int v = 0; v < SP1200Processor::kVoices; ++v)
-                if (proc.voicePadAt (v) >= 0) g.fillRect ((float) (proc.voicePosAt (v) / dur) * W - 1.f, 0.f, 2.f, H);
+                if (proc.voicePadAt (v) >= 0) g.fillRect (X (proc.voicePosAt (v)) - 1.f, 0.f, 2.f, H);
+        }
+        if (! peaks.empty() && dur > 0.0)
+        {
+            // overview strip (drag to pan) and zoom buttons
+            g.setColour (juce::Colours::white.withAlpha (0.08f)); g.fillRect (0.f, H - 8.f, W, 8.f);
+            if (vLen < dur * 0.999) { g.setColour (kBlue.withAlpha (0.85f)); g.fillRect ((float) (v0 / dur) * W, H - 8.f, juce::jmax (4.f, (float) (vLen / dur) * W), 8.f); }
+            const char* bt[3] = { "-", "+", "FIT" };
+            for (int i = 0; i < 3; ++i)
+            {
+                const auto b = btn (i);
+                g.setColour (juce::Colour (0xff17181b).withAlpha (0.9f)); g.fillRect (b);
+                g.setColour (kText); g.setFont (F (13.f, true, 1.f)); g.drawText (bt[i], b, juce::Justification::centred);
+            }
+            if (vLen < dur * 0.999) { g.setColour (kText.withAlpha (0.7f)); g.setFont (F (11.f, false, 1.f)); g.drawText (juce::String (dur / vLen, 1) + "x", juce::Rectangle<float> (W - 160.f, 2.f, 60.f, 16.f), juce::Justification::centredRight); }
         }
         if (proc.isBusy())
         {
@@ -224,34 +251,76 @@ public:
         g.setColour (juce::Colour (0xff17181b)); g.drawRoundedRectangle (r.reduced (0.5f), 4.f, 1.f);
     }
 
+    juce::Rectangle<float> btn (int i) const { return { (float) getWidth() - 92.f + (float) i * 28.f, 2.f, i == 2 ? 36.f : 24.f, 16.f }; }
+    double tAt (float x) const { const double dur = proc.duration(); return vStart + (double) x / (double) getWidth() * (vSpan > 0.0 ? vSpan : dur); }
+    void clampView (double dur)
+    {
+        if (dur <= 0.0) { vStart = 0.0; vSpan = 0.0; return; }
+        if (vSpan <= 0.0 || vSpan > dur) vSpan = dur;
+        vSpan = juce::jmax (vSpan, juce::jmin (dur, 0.02));
+        vStart = juce::jlimit (0.0, dur - vSpan, vStart);
+    }
+    void zoomAt (double factor, double tFocus)
+    {
+        const double dur = proc.duration(); if (dur <= 0.0) return;
+        clampView (dur);
+        const double frac = (tFocus - vStart) / vSpan;
+        vSpan = juce::jlimit (juce::jmin (dur, 0.02), dur, vSpan / factor);
+        vStart = tFocus - frac * vSpan; clampView (dur); repaint();
+    }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        const double dur = proc.duration(); if (dur <= 0.0) return;
+        clampView (dur);
+        if (e.mods.isShiftDown() || std::abs (w.deltaX) > std::abs (w.deltaY))
+        { vStart += (double) (e.mods.isShiftDown() ? w.deltaY : -w.deltaX) * -vSpan * 0.5; clampView (dur); repaint(); }
+        else zoomAt (std::pow (2.0, (double) w.deltaY * 3.0), tAt (e.position.x));
+    }
     void mouseDown (const juce::MouseEvent& e) override
     {
         const double dur = proc.duration();
         if (dur <= 0.0) return;
-        const double t = (double) e.position.x / (double) getWidth() * dur, tol = 7.0 / (double) getWidth() * dur;
+        clampView (dur); mode = 0;
+        if (e.position.y < 20.f)
+        {
+            for (int i = 0; i < 3; ++i) if (btn (i).contains (e.position))
+            {
+                if (i == 0) zoomAt (0.5, vStart + vSpan * 0.5); else if (i == 1) zoomAt (2.0, vStart + vSpan * 0.5); else { vStart = 0.0; vSpan = dur; repaint(); }
+                return;
+            }
+        }
+        if (e.position.y >= (float) getHeight() - 10.f || e.mods.isRightButtonDown() || e.mods.isMiddleButtonDown() || e.mods.isAltDown())
+        {
+            mode = (e.position.y >= (float) getHeight() - 10.f) ? 2 : 1; panStart = vStart;
+            if (mode == 2) { vStart = (double) e.position.x / (double) getWidth() * dur - vSpan * 0.5; clampView (dur); repaint(); panStart = vStart; }
+            return;
+        }
+        const double t = tAt (e.position.x), tol = 7.0 / (double) getWidth() * vSpan;
         int best = -1; double bd = tol;
         for (int i = 0; i < SP1200Processor::kPads; ++i)
         { const double c = proc.getChop (i); if (c >= 0 && std::abs (c - t) < bd) { bd = std::abs (c - t); best = i; } }
         if (best >= 0) { if (onSelect) onSelect (best); sel = best; }
         else proc.setChop (sel, juce::jlimit (0.0, dur, t));
-        dragging = true; repaint();
+        mode = 3; repaint();
     }
     void mouseDrag (const juce::MouseEvent& e) override
     {
-        const double dur = proc.duration();
-        if (dragging && dur > 0.0) { proc.setChop (sel, juce::jlimit (0.0, 1.0, (double) e.position.x / (double) getWidth()) * dur); repaint(); }
+        const double dur = proc.duration(); if (dur <= 0.0) return;
+        if (mode == 1) { vStart = panStart - (double) e.getDistanceFromDragStartX() / (double) getWidth() * vSpan; clampView (dur); repaint(); }
+        else if (mode == 2) { vStart = panStart + (double) e.getDistanceFromDragStartX() / (double) getWidth() * dur; clampView (dur); repaint(); }
+        else if (mode == 3) { proc.setChop (sel, juce::jlimit (0.0, dur, tAt (e.position.x))); repaint(); }
     }
     void mouseUp (const juce::MouseEvent&) override
     {
-        if (! dragging) return;
-        dragging = false;
+        const bool was = mode == 3; mode = 0;
+        if (! was) return;
         const int pad = sel; proc.padDown (pad);
         juce::WeakReference<SP1200Processor> w (&proc);
         juce::Timer::callAfterDelay (500, [w, pad] { if (w != nullptr) w->padUp (pad); });
     }
 private:
     SP1200Processor& proc;
-    bool dragging = false;
+    int mode = 0; double vStart = 0.0, vSpan = 0.0, panStart = 0.0;
 };
 
 struct Panel : public juce::Component
@@ -545,9 +614,9 @@ private:
         }
 
         double chopSum = 0; for (int i = 0; i < SP1200Processor::kPads; ++i) chopSum += proc.getChop (i) * (i + 1);
-        const bool needWave = mask != 0 || proc.isBusy() || chopSum != lastChopSum || wave.sel != sel || wave.bank != bank || proc.peaksVersion() != wave.peaksSeen;
+        const bool busyNow = proc.isBusy(); const bool needWave = mask != 0 || busyNow || busyNow != lastBusy || chopSum != lastChopSum || wave.sel != sel || wave.bank != bank || proc.peaksVersion() != wave.peaksSeen;
         if (proc.peaksVersion() != wave.peaksSeen) { wave.peaks = proc.getPeaks(); wave.peaksSeen = proc.peaksVersion(); }
-        lastChopSum = chopSum; wave.sel = sel; wave.bank = bank;
+        lastBusy = busyNow; lastChopSum = chopSum; wave.sel = sel; wave.bank = bank;
         if (needWave) wave.repaint();
 
         // LCD
@@ -555,7 +624,8 @@ private:
         juce::String l2;
         if (proc.isBusy()) l2 = proc.getBusyText().substring (0, 21) + juce::String::repeatedString (".", (int) ((juce::Time::getMillisecondCounter() / 300) % 4));
         else { l2 = proc.getStatusText(); if (l2.isEmpty()) l2 = "LOAD A SAMPLE"; l2 = l2.substring (0, 23); }
-        lcd.set (juce::String::formatted ("PAD %02d  BPM %5.1f", sel + 1, hb), l2);
+        const int ln = proc.lastNote.load();
+        lcd.set (ln >= 0 ? juce::String::formatted ("PAD %02d N%d BPM %5.1f", sel + 1, ln, hb) : juce::String::formatted ("PAD %02d  BPM %5.1f", sel + 1, hb), l2);
 
         // LEDs and dynamic labels
         monoRow.led->set (monoRow.key->getToggleState());   bitRow.led->set (bitRow.key->getToggleState());
@@ -594,7 +664,7 @@ private:
     sped::PadComp pads[16];
 
     int mode = 0, bank = 0, sel = 0, lastSel = -1;
-    double lastChopSum = -1.0;
+    double lastChopSum = -1.0; bool lastBusy = false;
     bool audHeld = false;
     std::unique_ptr<juce::FileChooser> chooser;
 
