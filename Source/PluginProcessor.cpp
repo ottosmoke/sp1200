@@ -2,26 +2,34 @@
 #include "PluginEditor.h"
 using namespace juce;
 
-static const char* kNames[12] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" };
-
+// =====================================================================================================
+//  parameters
+// =====================================================================================================
 static AudioProcessorValueTreeState::ParameterLayout makeLayout()
 {
     std::vector<std::unique_ptr<RangedAudioParameter>> p;
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "crunch", 1 }, "12-bit 26.04kHz", true));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "mono", 1 }, "Mono", false));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "gate", 1 }, "Gate", false));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "nomem", 1 }, "Bypass memory limit", false));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "hostbpm", 1 }, "Manual BPM (no host tempo)", NormalisableRange<float> (40.f, 240.f, 0.1f), 120.f));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "sbpm", 1 }, "Sample BPM", NormalisableRange<float> (40.f, 240.f, 0.1f), 120.f));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "tune", 1 }, "Tune (st)", NormalisableRange<float> (-12.f, 12.f, 0.01f), 0.f));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "decay", 1 }, "Decay", NormalisableRange<float> (0.f, 1.f, 0.001f), 1.f));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "trigmode", 1 }, "Trigger points", true));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "crunchamt", 1 }, "Crunch", NormalisableRange<float> (0.f, 1.f, 0.001f), 0.4f));
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "noise", 1 }, "Noise floor", NormalisableRange<float> (0.f, 1.f, 0.001f), 0.45f));
-    p.push_back (std::make_unique<AudioParameterInt> (ParameterID { "basenote", 1 }, "Base note", 0, 96, 36));
-    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "stem", 1 }, "Stem", StringArray { "Full mix", "Drums", "Bass", "Vocals", "Keys" }, 0));
-    p.push_back (std::make_unique<AudioParameterInt> (ParameterID { "keyshift", 1 }, "Key shift (st)", -12, 12, 0));
-    p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "keepstretch", 1 }, "Keep pitch when stretching", true));
+    auto B  = [&] (const char* id, const char* name, bool def) { p.push_back (std::make_unique<AudioParameterBool> (ParameterID { id, 1 }, name, def)); };
+    auto Fl = [&] (const char* id, const char* name, float lo, float hi, float step, float def)
+              { p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { id, 1 }, name, NormalisableRange<float> (lo, hi, step), def)); };
+    auto In = [&] (const char* id, const char* name, int lo, int hi, int def) { p.push_back (std::make_unique<AudioParameterInt> (ParameterID { id, 1 }, name, lo, hi, def)); };
+    auto Ch = [&] (const char* id, const char* name, StringArray items, int def) { p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { id, 1 }, name, items, def)); };
+
+    B  ("crunch", "12-bit 26.04kHz", true);
+    Fl ("crunchamt", "Crunch", 0.f, 1.f, 0.001f, 0.4f);
+    Fl ("noise", "Noise floor", 0.f, 1.f, 0.001f, 0.45f);
+    Fl ("gain", "Input gain", 0.f, 2.f, 0.01f, 1.f);
+    Fl ("level", "Mix volume", 0.f, 1.5f, 0.01f, 1.f);
+    Ch ("playmode", "Play mode", { "Trigger", "Gate", "One-shot" }, 0);
+    B  ("mono", "Mono", false);
+    B  ("nomem", "Bypass memory limit", false);
+    B  ("keepstretch", "Keep pitch when stretching", true);
+    Fl ("hostbpm", "Manual BPM (no host tempo)", 40.f, 240.f, 0.1f, 120.f);
+    Fl ("sbpm", "Sample BPM", 40.f, 240.f, 0.01f, 120.f);
+    In ("keyshift", "Key shift (st)", -12, 12, 0);
+    In ("basenote", "Base note", 0, 96, 36);
+    Ch ("stem", "Stem", { "Full mix", "Drums", "Bass", "Vocals", "Keys" }, 0);
+    Ch ("nchops", "Chops", { "8", "16", "24", "32" }, 3);
+    Ch ("griddiv", "Beat grid", { "Auto", "1/4 beat", "1/2 beat", "1 beat", "2 beats", "1 bar", "2 bars" }, 0);
     return { p.begin(), p.end() };
 }
 
@@ -29,419 +37,650 @@ SP1200Processor::SP1200Processor()
     : AudioProcessor (BusesProperties().withOutput ("Output", AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "STATE", makeLayout())
 {
-    chops.fill (-1.0);
-    apvts.addParameterListener ("crunch", this);
-    apvts.addParameterListener ("crunchamt", this);
+    for (auto& c : chops) c.store (-1.0);
+    for (auto& v : padTune) v.store (0.f);
+    for (auto& v : padDecay) v.store (1.f);
+    for (auto& v : padLevel) v.store (0.8f);
+    for (auto& v : voicePad) v.store (-1);
+    for (auto& v : voicePos) v.store (0.0);
+    for (auto& v : stemHave) v.store (false);
+    for (auto id : { "crunch", "crunchamt", "gain", "sbpm" }) apvts.addParameterListener (id, this);
+    startTimer (100);
 }
 
-SP1200Processor::~SP1200Processor() { cancelPendingUpdate(); apvts.removeParameterListener ("crunch", this); apvts.removeParameterListener ("crunchamt", this); }
+SP1200Processor::~SP1200Processor()
+{
+    stopTimer();
+    for (auto id : { "crunch", "crunchamt", "gain", "sbpm" }) apvts.removeParameterListener (id, this);
+    if (auto* c = activeChild.load()) c->kill();
+    pool.removeAllJobs (true, 30000);
+}
 
-void SP1200Processor::parameterChanged (const String&, float) { triggerAsyncUpdate(); }
+int SP1200Processor::nChops() const { return 8 * ((int) param ("nchops") + 1); }
 
-void SP1200Processor::setParam (const char* id, float v)
+float SP1200Processor::getPadValue (int mode, int pad) const
+{
+    pad = jlimit (0, kPads - 1, pad);
+    return mode == 0 ? padTune[(size_t) pad].load() : mode == 1 ? padDecay[(size_t) pad].load() : padLevel[(size_t) pad].load();
+}
+
+void SP1200Processor::setPadValue (int mode, int pad, float v)
+{
+    pad = jlimit (0, kPads - 1, pad);
+    if (mode == 0) padTune[(size_t) pad].store (jlimit (-12.f, 12.f, v));
+    else if (mode == 1) padDecay[(size_t) pad].store (jlimit (0.f, 1.f, v));
+    else padLevel[(size_t) pad].store (jlimit (0.f, 1.f, v));
+}
+
+String SP1200Processor::keyName() const
+{
+    if (! hasSample.load()) return "--";
+    static const char* n[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+    const int shift = (int) std::lround (param ("keyshift"));
+    const int r = ((detRoot.load() + shift) % 12 + 12) % 12;
+    String s = String (n[r]) + (detMinor.load() ? "m" : "");
+    if (shift != 0) s << (shift > 0 ? " +" : " ") << shift;
+    return s;
+}
+
+void SP1200Processor::setParam (const String& id, float v)
 {
     if (auto* p = apvts.getParameter (id)) p->setValueNotifyingHost (p->convertTo0to1 (v));
 }
 
-// WSOLA time stretch: S > 1 = faster/shorter, pitch unchanged
-static std::vector<float> wsola (const std::vector<float>& x, double S)
+void SP1200Processor::pushParam (const String& id, float v)
 {
-    const int N = 1024, Hs = 256, D = 64;
-    std::vector<float> w ((size_t) N);
-    for (int i = 0; i < N; ++i) w[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * MathConstants<float>::pi * (float) i / (float) N);
-    const size_t nOut = (size_t) ((double) x.size() / S);
-    std::vector<float> y (nOut + (size_t) N, 0.f);
-    long prev = 0;
-    for (long k = 0, o = 0; (size_t) o < nOut; ++k, o += Hs)
-    {
-        long a = (long) std::llround ((double) k * Hs * S);
-        if (k > 0)
-        {
-            const long ref = prev + Hs; double bestC = -1e30; long bo = 0;
-            for (long d = -D; d <= D; d += 4)
-            {
-                const long c = a + d; if (c < 0 || c + N >= (long) x.size()) continue;
-                double sum = 0; for (int i = 0; i < N - Hs; i += 4) sum += (double) x[(size_t) (c + i)] * x[(size_t) (ref + i)];
-                if (sum > bestC) { bestC = sum; bo = d; }
-            }
-            a += bo;
-        }
-        if (a < 0) a = 0;
-        if (a + N >= (long) x.size()) break;
-        for (int i = 0; i < N; ++i) y[(size_t) (o + i)] += x[(size_t) (a + i)] * w[(size_t) i];
-        prev = a;
-    }
-    for (auto& v : y) v *= 0.5f;
-    y.resize (nOut);
-    return y;
+    WeakReference<SP1200Processor> weak (this);
+    MessageManager::callAsync ([weak, id, v] { if (weak != nullptr) weak->setParam (id, v); });
 }
 
-double SP1200Processor::semisNow() const
+void SP1200Processor::parameterChanged (const String& id, float v)
 {
-    double s = param ("tune") + param ("keyshift");
-    return s;
+    if (id == "sbpm") sbpmEff.store ((double) v);
+    else { convDirtyAt.store (Time::getMillisecondCounter()); convDirty.store (true); }
 }
 
+// =====================================================================================================
+//  message-thread timer: debounced re-render when the converter settings or the tempo/key change
+// =====================================================================================================
 double SP1200Processor::stretchTarget() const
 {
     if (param ("keepstretch") < 0.5f) return 1.0;
-    const double T = hostBpm / jmax (1.0, (double) param ("sbpm"));
-    const double S = T / std::pow (2.0, semisNow() / 12.0);
-    return (S > 0.05 && S < 20.0 && std::abs (S - 1.0) > 0.002) ? S : 1.0;
+    const double T = hostBpmA.load() / jmax (1.0, sbpmEff.load());
+    const double S = jlimit (0.25, 4.0, T / std::pow (2.0, (double) param ("keyshift") / 12.0));
+    return std::abs (S - 1.0) > 0.002 ? S : 1.0;
 }
 
-String SP1200Processor::targetKeyName() const
+void SP1200Processor::timerCallback()
 {
-    ScopedLock sl (lock);
-    if (srcMono.empty()) return "-";
-    const int shift = (int) std::round (param ("keyshift"));
-    return String (kNames[((detRoot + shift) % 12 + 12) % 12]) + (detMinor ? " min" : " maj") + (shift != 0 ? String (" (") + (shift > 0 ? "+" : "") + String (shift) + ")" : String());
-}
-
-// ---- SP-1200 converter model: input filter, nearest-sample decimation to 26.04 kHz, 12-bit rounding (Crunch widens the filter, adds drive, and above 0.5 lowers the bit depth)
-void SP1200Processor::rebuild()
-{
-    ScopedLock sl (lock);
-    if (srcMono.empty()) return;
-    const bool crunch = param ("crunch") > 0.5f;
-    const float cr = param ("crunchamt");
-    const double a = 1.0 - std::exp (-2.0 * MathConstants<double>::pi * 10000.0 * (1.0 + 0.6 * cr) / srcSR);
-    const float dr = 1.f + 0.8f * cr;
-    const float lv = cr <= 0.5f ? 2047.f : 2047.f * std::pow (2.f, -(cr - 0.5f) * 8.f);
-    for (size_t k = 0; k < 5; ++k)
+    const auto now = Time::getMillisecondCounter();
     {
-        const auto& in = k == 0 ? srcMono : stemSrc[k];
-        auto& out = procs[k];
-        if (in.empty()) { out.clear(); continue; }
-        const size_t outN = (size_t) (srcDur * kSR); const double step = srcSR / kSR;
-        double nextIdx = 0; float y[4] = { 0, 0, 0, 0 };
-        out.assign (outN, 0.f); size_t o = 0;
-        for (size_t i = 0; i < in.size() && o < outN; ++i)
-        {
-            float x = in[i];
-            for (int j = 0; j < 4; ++j) { y[j] += (float) a * (x - y[j]); x = y[j]; }
-            if ((double) i >= nextIdx)
-            {
-                if (crunch) { x = jlimit (-1.f, 1.f, x); x += cr * (std::tanh (x * dr) / std::tanh (dr) - x); x = std::round (x * lv) / (lv + 1.f); }
-                out[o++] = x; nextIdx += step;
-            }
-        }
+        const ScopedLock sl (retireLock);
+        retired.erase (std::remove_if (retired.begin(), retired.end(), [now] (const Retired& r) { return now - r.t > 3000; }), retired.end());
     }
-    const double S = stretchTarget();
-    for (size_t k = 0; k < 5; ++k)
+    if (! hasSample.load() || jobs.load() > 0) return;
+
+    if (convDirty.load())
     {
-        if (S == 1.0 || procs[k].empty()) stretched[k].clear();
-        else stretched[k] = wsola (procs[k], S);
+        if (now - convDirtyAt.load() > 350) { convDirty.store (false); post ("CONVERTING", [this] { buildAudio (true); }, false); }
+        return;
     }
-    curS = S; lastReqS = S; wantS = S;
-    for (auto& v : voices) v.on = false;
-}
-
-// ---- analysis
-static void fluxOf (const std::vector<float>& m, std::vector<float>& fl, int h)
-{
-    const size_t N = m.size() / (size_t) h; std::vector<float> r (N); fl.assign (N, 0.f);
-    for (size_t i = 0; i < N; ++i) { double s = 0; for (int j = 0; j < h; ++j) { float v = m[i * (size_t) h + (size_t) j]; s += v * v; } r[i] = (float) std::sqrt (s / h); }
-    for (size_t i = 1; i < N; ++i) fl[i] = std::max (0.f, r[i] - r[i - 1]);
-}
-
-double SP1200Processor::detectBpm() const
-{
-    const int h = 512; std::vector<float> fl; fluxOf (srcMono, fl, h);
-    const double rate = srcSR / h;
-    const int lo = (int) std::floor (rate * 60 / 180), hi = (int) std::ceil (rate * 60 / 70);
-    if (fl.size() < (size_t) hi + 4) return 120.0;
-    std::vector<double> sc ((size_t) hi + 2, 0.0);
-    for (int l = lo - 1; l <= hi + 1; ++l)
-    { double s = 0; for (size_t i = (size_t) l; i < fl.size(); ++i) s += fl[i] * fl[i - (size_t) l]; sc[(size_t) l] = s / (double) (fl.size() - (size_t) l); }
-    int bl = lo; for (int l = lo; l <= hi; ++l) if (sc[(size_t) l] > sc[(size_t) bl]) bl = l;
-    const double A = sc[(size_t) bl - 1], B = sc[(size_t) bl], C = sc[(size_t) bl + 1], d = A - 2 * B + C;
-    const double off = d != 0 ? 0.5 * (A - C) / d : 0;
-    double bpm = 60 * rate / ((double) bl + off);
-    while (bpm < 80) bpm *= 2; while (bpm > 160) bpm /= 2;
-    return bpm;
-}
-
-std::vector<double> SP1200Processor::onsets() const
-{
-    const int h = 512; std::vector<float> fl; fluxOf (srcMono, fl, h);
-    if (fl.size() < 4) return {};
-    double mean = 0; for (auto v : fl) mean += v; mean /= (double) fl.size();
-    std::vector<std::pair<float, double>> c;
-    for (size_t i = 2; i + 1 < fl.size(); ++i)
-        if (fl[i] > fl[i - 1] && fl[i] >= fl[i + 1] && fl[i] > mean * 1.5)
-            c.push_back ({ fl[i], std::max (0.0, (double) (i - 1) * h / srcSR) });
-    std::sort (c.begin(), c.end(), [] (auto& a, auto& b) { return a.first > b.first; });
-    std::vector<double> pick;
-    for (auto& o : c)
+    const double want = stretchTarget();
+    double have = 1.0;
+    { const SpinLock::ScopedLockType sl (audioLock); if (audio) have = audio->S; }
+    if (std::abs (want - have) > 0.003 * have)
     {
-        if (pick.size() >= 32) break;
-        bool ok = true; for (auto p : pick) if (std::abs (p - o.second) <= 0.1) { ok = false; break; }
-        if (ok) pick.push_back (o.second);
+        if (std::abs (want - pendingS) > 1e-9) { pendingS = want; pendingAt = now; }
+        else if (now - pendingAt > 400) { pendingS = -1.0; post ("TIME-STRETCHING", [this] { buildAudio (false); }, false); }
     }
-    std::sort (pick.begin(), pick.end());
-    return pick;
+    else pendingS = -1.0;
 }
 
-void SP1200Processor::detectKey()
+// =====================================================================================================
+//  worker thread: loading, analysis, rendering
+// =====================================================================================================
+void SP1200Processor::post (const String& text, std::function<void()> fn, bool spinner)
 {
-    const int d = 4; const double sr = srcSR / d;
-    const size_t len = std::min<size_t> (srcMono.size(), (size_t) (srcSR * 40)), st = (srcMono.size() - len) / 2;
-    std::vector<float> x (len / (size_t) d);
-    for (size_t i = 0; i < x.size(); ++i) { float s = 0; for (int j = 0; j < d; ++j) s += srcMono[st + i * (size_t) d + (size_t) j]; x[i] = s / d; }
-    const int N = 8192; std::vector<float> w ((size_t) N);
-    for (int i = 0; i < N; ++i) w[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * MathConstants<float>::pi * (float) i / N);
-    double ch[12] = {};
-    for (size_t f = 0; f + (size_t) N <= x.size(); f += (size_t) N * 2)
-        for (int n = 36; n < 84; ++n)
-        {
-            const double fr = 440.0 * std::pow (2.0, (n - 69) / 12.0), co = 2.0 * std::cos (2.0 * MathConstants<double>::pi * fr / sr);
-            double s1 = 0, s2 = 0;
-            for (int i = 0; i < N; ++i) { double s0 = x[f + (size_t) i] * w[(size_t) i] + co * s1 - s2; s2 = s1; s1 = s0; }
-            ch[n % 12] += std::sqrt (std::max (0.0, s1 * s1 + s2 * s2 - co * s1 * s2));
-        }
-    const double MJ[12] = { 6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88 };
-    const double MN[12] = { 6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17 };
-    double ma = 0, mb = 0; for (int i = 0; i < 12; ++i) { ma += ch[i] / 12; mb += MJ[i] / 12; }
-    double best = -9; detRoot = 0; detMinor = false;
-    for (int r = 0; r < 12; ++r) for (int mn = 0; mn < 2; ++mn)
+    if (spinner) { ++busy; setBusyText (text); }
+    ++jobs;
+    pool.addJob ([this, spinner, fn = std::move (fn)]
     {
-        const double* p = mn ? MN : MJ; double pm = 0; for (int i = 0; i < 12; ++i) pm += p[i] / 12;
-        double nu = 0, da = 0, db = 0;
-        for (int i = 0; i < 12; ++i) { double u = ch[(i + r) % 12] - ma, v = p[i] - pm; nu += u * v; da += u * u; db += v * v; }
-        double s = nu / std::sqrt (da * db + 1e-12);
-        if (s > best) { best = s; detRoot = r; detMinor = mn == 1; }
-    }
+        try { fn(); }
+        catch (...) { setStatus ("ERROR - OUT OF MEMORY?"); }
+        --jobs;
+        if (spinner) --busy;
+    });
 }
 
-// ---- editor-facing API
-bool SP1200Processor::loadFile (const File& f, bool autoChop)
+static std::vector<float> readMono (const File& f, double& sr)
 {
     AudioFormatManager fm; fm.registerBasicFormats();
     std::unique_ptr<AudioFormatReader> r (fm.createReaderFor (f));
-    if (r == nullptr) return false;
-    const int n = (int) std::min<int64> (r->lengthInSamples, (int64) (r->sampleRate * 600));
-    AudioBuffer<float> tmp ((int) r->numChannels, n);
-    r->read (&tmp, 0, n, 0, true, true);
-    std::vector<float> m ((size_t) n, 0.f);
-    for (int c = 0; c < tmp.getNumChannels(); ++c)
-        for (int i = 0; i < n; ++i) m[(size_t) i] += tmp.getSample (c, i) / (float) tmp.getNumChannels();
-    int stemKind = 0;
+    if (r == nullptr || r->lengthInSamples <= 0 || r->numChannels == 0) return {};
+    sr = r->sampleRate;
+    const int64 n = jmin ((int64) (sr * 900.0), r->lengthInSamples);
+    const int chans = (int) r->numChannels;
+    std::vector<float> out ((size_t) n, 0.f);
+    const int blockSize = 65536;
+    AudioBuffer<float> blk (chans, blockSize);
+    for (int64 pos = 0; pos < n; pos += blockSize)
     {
-        ScopedLock sl (lock);
-        const String nm = f.getFileName().toLowerCase();
-        int kind = nm.contains ("drum") || nm.contains ("perc") ? 1 : nm.contains ("bass") ? 2
-                 : (nm.contains ("vocal") || nm.contains ("vox") || nm.contains ("acap")) ? 3
-                 : (nm.contains ("key") || nm.contains ("piano") || nm.contains ("other") || nm.contains ("synth")) ? 4 : 0;
-        if (kind == 0) kind = (int) param ("stem");
-        if (autoChop && ! srcMono.empty() && kind > 0)
+        const int num = (int) jmin ((int64) blockSize, n - pos);
+        blk.clear();
+        r->read (&blk, 0, num, pos, true, chans > 1);
+        for (int c = 0; c < chans; ++c)
         {
-            m.resize (srcMono.size(), 0.f); stemSrc[(size_t) kind] = std::move (m); stemKind = kind;
+            const float* d = blk.getReadPointer (c);
+            for (int i = 0; i < num; ++i) out[(size_t) (pos + i)] += d[i] / (float) chans;
         }
-        else
-        {
-            srcMono = std::move (m); srcSR = r->sampleRate; srcDur = n / srcSR;
-            fileName = f.getFileName(); filePath = f;
-            for (auto& v : voices) v.on = false;
-            for (auto& st : stemSrc) st.clear();
-            detBpm = detectBpm(); detectKey();
-            if (autoChop) { chops.fill (-1.0); }
-        }
-    }
-    if (stemKind > 0) { rebuild(); setParam ("stem", (float) stemKind); return true; }
-    setParam ("stem", 0.f);
-    rebuild();
-    if (autoChop) { setParam ("sbpm", (float) detBpm); findSamples(); }
-    return true;
-}
-
-void SP1200Processor::findSamples()
-{
-    ScopedLock sl (lock); if (srcMono.empty()) return;
-    auto o = onsets(); chops.fill (-1.0);
-    if (o.empty()) { randomChops(); return; }
-    for (size_t i = 0; i < o.size(); ++i) chops[i] = o[i];
-}
-
-void SP1200Processor::randomChops()
-{
-    ScopedLock sl (lock); if (srcMono.empty()) return;
-    Random rnd; std::vector<double> t;
-    while (t.size() < 32) { double v = rnd.nextDouble() * (srcDur - 0.1); bool ok = true; for (auto x : t) if (std::abs (x - v) <= 0.12) ok = false; if (ok) t.push_back (v); }
-    std::sort (t.begin(), t.end()); chops.fill (-1.0);
-    for (size_t i = 0; i < 32; ++i) chops[i] = t[i];
-}
-
-// Beat chop: finds the beat phase from the onset envelope, lays a grid at the Sample BPM and snaps grid points to nearby transients
-void SP1200Processor::beatChop (double beatsPerSlice)
-{
-    ScopedLock sl (lock); if (srcMono.empty()) return;
-    const int h = 512; std::vector<float> fl; fluxOf (srcMono, fl, h);
-    if (fl.size() < 8) return;
-    const double bpm = jmax (40.0, (double) param ("sbpm")), rate = srcSR / h, Pb = 60.0 / bpm * rate;
-    double bestS = -1, bestPh = 0;
-    for (double ph = 0; ph < Pb; ph += 0.5)
-    { double s = 0; for (double q = ph; q < (double) fl.size() - 1; q += Pb) s += fl[(size_t) q]; if (s > bestS) { bestS = s; bestPh = ph; } }
-    double mean = 0; for (auto v : fl) mean += v; mean /= (double) fl.size();
-    std::vector<double> c;
-    for (size_t i = 2; i + 1 < fl.size(); ++i)
-        if (fl[i] > fl[i - 1] && fl[i] >= fl[i + 1] && fl[i] > mean * 1.5) c.push_back (std::max (0.0, (double) (i - 1) * h / srcSR));
-    const double len = beatsPerSlice * 60.0 / bpm, t0 = bestPh * h / srcSR, first = c.empty() ? 0.0 : c.front();
-    int j = std::max (0, (int) std::ceil ((first - len * 0.5 - t0) / len));
-    chops.fill (-1.0);
-    for (int n = 0; n < 32; ++n, ++j)
-    {
-        const double t = t0 + j * len; if (t >= srcDur - 0.05) break;
-        double best = t, bd = std::min (0.05, len * 0.25);
-        for (auto o : c) if (std::abs (o - t) < bd) { bd = std::abs (o - t); best = o; }
-        chops[(size_t) n] = jlimit (0.0, srcDur, best);
-    }
-}
-
-void SP1200Processor::clearChops() { ScopedLock sl (lock); chops.fill (-1.0); }
-void SP1200Processor::setChop (int pad, double s) { ScopedLock sl (lock); chops[(size_t) jlimit (0, 31, pad)] = jlimit (0.0, srcDur, s); }
-void SP1200Processor::redetectBpm() { double b; { ScopedLock sl (lock); if (srcMono.empty()) return; detBpm = b = detectBpm(); } setParam ("sbpm", (float) b); }
-
-std::vector<std::pair<float, float>> SP1200Processor::getPeaks (int n) const
-{
-    ScopedLock sl (lock); std::vector<std::pair<float, float>> out;
-    if (srcMono.empty() || n <= 0) return out;
-    const double spp = (double) srcMono.size() / n;
-    for (int x = 0; x < n; ++x)
-    {
-        size_t a = (size_t) (x * spp), b = std::min (srcMono.size(), (size_t) ((x + 1) * spp)); float mn = 0, mx = 0;
-        size_t st = std::max<size_t> (1, (b - a) / 40);
-        for (size_t i = a; i < b; i += st) { mn = std::min (mn, srcMono[i]); mx = std::max (mx, srcMono[i]); }
-        out.push_back ({ mn, mx });
     }
     return out;
 }
 
-String SP1200Processor::info() const
+static int stemKindFromName (const String& name)
 {
-    ScopedLock sl (lock);
-    if (srcMono.empty()) return "Drop a sample or press LOAD";
-    return fileName + "   key " + kNames[detRoot] + (detMinor ? " min" : " maj") + "   detected " + String (detBpm, 1) + " BPM";
+    const auto s = name.toLowerCase();
+    if (s.contains ("drum") || s.contains ("perc")) return 1;
+    if (s.contains ("bass")) return 2;
+    if (s.contains ("vocal") || s.contains ("vox") || s.contains ("acap")) return 3;
+    if (s.contains ("key") || s.contains ("piano") || s.contains ("other") || s.contains ("instrument") || s.contains ("synth") || s.contains ("melod")) return 4;
+    return 0;
 }
 
-// ---- playback
-bool SP1200Processor::chopRange (int pad, double& s, double& e) const
+void SP1200Processor::loadFiles (const Array<File>& files)
 {
-    const double p = chops[(size_t) pad]; if (p < 0 || srcMono.empty()) return false;
-    double nx = srcDur; for (auto c : chops) if (c > p + 1e-4 && c < nx) nx = c;
-    s = p; e = param ("trigmode") > 0.5f ? srcDur : std::min (nx, p + kMaxChop); return e > s;
+    Array<File> sorted (files);
+    std::stable_sort (sorted.begin(), sorted.end(), [] (const File& a, const File& b)
+                      { return (stemKindFromName (a.getFileName()) > 0) < (stemKindFromName (b.getFileName()) > 0); });
+    for (const auto& f : sorted)
+    {
+        const File ff (f);
+        post ("LOADING " + ff.getFileName().toUpperCase().substring (0, 18), [this, ff] { loadFileJob (ff); });
+    }
 }
 
-bool SP1200Processor::memOk (int pad) const
+void SP1200Processor::loadFileJob (const File& f)
 {
-    if (param ("nomem") > 0.5f || param ("trigmode") > 0.5f) return true;
+    double sr = 44100.0;
+    auto m = readMono (f, sr);
+    if (m.empty()) { setStatus ("CANNOT READ FILE"); return; }
+    const double d = (double) m.size() / sr;
+    const int kind = stemKindFromName (f.getFileName());
+    if (kind > 0 && ! src[0].empty() && std::abs (d - srcDur) < 0.03 * srcDur)
+    {
+        addStem (kind, std::move (m), sr, f);
+        buildAudio (true);
+        setStatus (String ("STEM LOADED: ") + (kind == 1 ? "DRUMS" : kind == 2 ? "BASS" : kind == 3 ? "VOCALS" : "KEYS"));
+        pushParam ("stem", (float) kind);
+    }
+    else setMain (std::move (m), sr, f, true);
+}
+
+std::vector<float> SP1200Processor::fitToMain (const std::vector<float>& in, double sr) const
+{
+    std::vector<float> out (src[0].size(), 0.f);
+    const double ratio = sr / srcSR;
+    for (size_t i = 0; i < out.size(); ++i)
+    {
+        const double x = (double) i * ratio; const size_t i0 = (size_t) x;
+        if (i0 + 1 >= in.size()) break;
+        const float fr = (float) (x - (double) i0);
+        out[i] = in[i0] * (1.f - fr) + in[i0 + 1] * fr;
+    }
+    return out;
+}
+
+void SP1200Processor::addStem (int kind, std::vector<float> m, double sr, const File& f)
+{
+    src[(size_t) kind] = fitToMain (m, sr);
+    stemHave[(size_t) kind].store (true);
+    const ScopedLock sl (uiLock);
+    stemPath[(size_t) kind] = f;
+}
+
+void SP1200Processor::setMain (std::vector<float> m, double sr, const File& f, bool autoChop)
+{
+    src[0] = std::move (m); srcSR = sr; srcDur = (double) src[0].size() / sr;
+    for (int k = 1; k < kStems; ++k) { src[(size_t) k].clear(); stemHave[(size_t) k].store (false); }
+    stemHave[0].store (true);
+    convCache.reset();
+    durA.store (srcDur);
+    hasSample.store (true);
+    {
+        const ScopedLock sl (uiLock);
+        filePath = f; fileName = f.getFileName();
+        for (auto& p : stemPath) p = File();
+    }
+
+    setBusyText ("ANALYSING RHYTHM AND KEY");
+    flux = sp::onsetEnvelope (src[0], srcSR);
+    const auto tp = sp::analyseTempo (flux);
+    const auto key = sp::detectKey (src[0], srcSR);
+    detRoot.store (key.root); detMinor.store (key.minor);
+    if (autoChop && tp.ok) { sbpmEff.store (tp.bpm); pushParam ("sbpm", (float) tp.bpm); }
+    else sbpmEff.store ((double) param ("sbpm"));
+
+    computePeaks();
+    if (autoChop) setChopsFrom (sp::findSamples (flux, srcDur, nChops()));
+    buildAudio (true);
+    setStatus (f.getFileName());
+    if (autoChop) pushParam ("stem", 0.f);
+}
+
+void SP1200Processor::computePeaks()
+{
+    const int cols = 2048;
+    std::vector<std::pair<float, float>> pk ((size_t) cols, { 0.f, 0.f });
+    const auto& m = src[0];
+    if (! m.empty())
+    {
+        const double spp = (double) m.size() / cols;
+        for (int x = 0; x < cols; ++x)
+        {
+            const size_t a = (size_t) (x * spp), b = jmin (m.size(), (size_t) ((x + 1) * spp));
+            const size_t st = jmax<size_t> (1, (b - a) / 64);
+            float mn = 0.f, mx = 0.f;
+            for (size_t i = a; i < b; i += st) { mn = jmin (mn, m[i]); mx = jmax (mx, m[i]); }
+            pk[(size_t) x] = { mn, mx };
+        }
+    }
+    { const ScopedLock sl (uiLock); peaks = std::move (pk); }
+    ++peaksVer;
+}
+
+void SP1200Processor::buildAudio (bool redoConv)
+{
+    if (src[0].empty()) return;
+    if (redoConv || convCache == nullptr)
+    {
+        setBusyText ("12-BIT CONVERSION");
+        auto c = std::make_shared<Conv>();
+        const bool crunch = param ("crunch") > 0.5f;
+        const float cr = param ("crunchamt"), g = param ("gain");
+        for (size_t k = 0; k < (size_t) kStems; ++k)
+            if (! src[k].empty()) c->buf[k] = sp::convert (src[k], srcSR, crunch, cr, g, kSR);
+        convCache = c;
+    }
+    const double S = stretchTarget();
+    auto a = std::make_shared<Audio>();
+    a->conv = convCache; a->dur = srcDur; a->S = S;
+    if (S != 1.0)
+    {
+        setBusyText ("TIME-STRETCHING");
+        for (size_t k = 0; k < (size_t) kStems; ++k)
+            if (! convCache->buf[k].empty()) a->str[k] = sp::wsola (convCache->buf[k], S);
+    }
+    publish (a);
+}
+
+void SP1200Processor::publish (std::shared_ptr<const Audio> a)
+{
+    std::shared_ptr<const Audio> old;
+    {
+        const SpinLock::ScopedLockType sl (audioLock);
+        old = audio; audio = std::move (a);
+    }
+    const ScopedLock sl (retireLock);
+    retired.push_back ({ std::move (old), Time::getMillisecondCounter() });
+}
+
+void SP1200Processor::setChopsFrom (const std::vector<double>& t)
+{
+    const int n = nChops();
+    for (int i = 0; i < kPads; ++i)
+        chops[(size_t) i].store (i < n && i < (int) t.size() ? jlimit (0.0, srcDur, t[(size_t) i]) : -1.0);
+}
+
+// ---- chop tools (queued to the worker)
+void SP1200Processor::findSamples()
+{
+    post ("FINDING SAMPLES", [this]
+    {
+        if (src[0].empty()) return;
+        setChopsFrom (sp::findSamples (flux, srcDur, nChops()));
+        setStatus ("FOUND " + String (nChops()) + " SAMPLES");
+    });
+}
+
+void SP1200Processor::beatChop()
+{
+    post ("FINDING THE BEAT", [this]
+    {
+        if (src[0].empty()) return;
+        static const double grid[] = { 0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0 };
+        const int gi = jlimit (0, 6, (int) param ("griddiv"));
+        double used = 0;
+        auto t = sp::beatChops (flux, sbpmEff.load(), srcDur, nChops(), grid[gi], &used);
+        if (t.size() < 2) { setStatus ("NO BEAT FOUND - CHECK BPM"); return; }
+        setChopsFrom (t);
+        setStatus ("BEAT CHOP " + String ((int) t.size()) + " X " + String (used) + " BEATS");
+    });
+}
+
+void SP1200Processor::randomChops()
+{
+    post ("SETTING RANDOM CHOPS", [this]
+    {
+        if (src[0].empty()) return;
+        setChopsFrom (sp::randomChops (srcDur, nChops(), (uint32) Random::getSystemRandom().nextInt()));
+        setStatus ("RANDOM CHOPS SET");
+    });
+}
+
+void SP1200Processor::clearChops()
+{
+    for (auto& c : chops) c.store (-1.0);
+    setStatus ("CHOPS CLEARED");
+}
+
+void SP1200Processor::detectBpm()
+{
+    post ("DETECTING BPM", [this]
+    {
+        if (src[0].empty()) return;
+        const auto tp = sp::analyseTempo (flux);
+        if (! tp.ok) { setStatus ("BPM NOT FOUND"); return; }
+        sbpmEff.store (tp.bpm); pushParam ("sbpm", (float) tp.bpm);
+        setStatus ("BPM " + String (tp.bpm, 1));
+    });
+}
+
+// ---- stem separation by running the free Demucs program (if installed)
+void SP1200Processor::separateStems() { post ("SEPARATING STEMS - A FEW MINUTES", [this] { separateStemsJob(); }); }
+
+void SP1200Processor::separateStemsJob()
+{
+    File in; { const ScopedLock sl (uiLock); in = filePath; }
+    if (! in.existsAsFile()) { setStatus ("LOAD A SAMPLE FIRST"); return; }
+
+    const auto outDir = File::getSpecialLocation (File::tempDirectory).getChildFile ("SP1200Stems").getChildFile (String::toHexString (in.getFullPathName().hashCode64()));
+    outDir.createDirectory();
+    const StringArray tail { "-n", "htdemucs", "--out", outDir.getFullPathName(), in.getFullPathName() };
+    std::vector<StringArray> tries;
+    for (auto head : { StringArray { "demucs" }, StringArray { "python", "-m", "demucs" }, StringArray { "py", "-m", "demucs" }, StringArray { "python3", "-m", "demucs" } })
+    { head.addArray (tail); tries.push_back (head); }
+
+    bool ok = false, started = false; String log;
+    for (auto& cmd : tries)
+    {
+        ChildProcess cp;
+        activeChild.store (&cp);
+        if (! cp.start (cmd, ChildProcess::wantStdErr | ChildProcess::wantStdOut)) { activeChild.store (nullptr); continue; }
+        started = true;
+        log = cp.readAllProcessOutput();
+        cp.waitForProcessToFinish (-1);
+        const auto code = cp.getExitCode();
+        activeChild.store (nullptr);
+        if (code == 0) { ok = true; break; }
+        const bool missing = log.containsIgnoreCase ("No module named") || log.containsIgnoreCase ("not recognized")
+                          || log.containsIgnoreCase ("Python was not found") || code == 9009 || code == 127;
+        if (! missing) break;
+    }
+
+    int got = 0;
+    if (ok)
+    {
+        static const char* names[] = { "", "drums", "bass", "vocals", "other" };
+        const auto stemDir = outDir.getChildFile ("htdemucs").getChildFile (in.getFileNameWithoutExtension());
+        for (int k = 1; k <= 4; ++k)
+        {
+            File f = stemDir.getChildFile (String (names[k]) + ".wav");
+            if (! f.existsAsFile())
+            {
+                const auto found = outDir.findChildFiles (File::findFiles, true, String (names[k]) + ".wav");
+                if (found.size() > 0) f = found.getFirst();
+            }
+            if (! f.existsAsFile()) continue;
+            double sr = 44100.0; auto m = readMono (f, sr);
+            if (! m.empty()) { addStem (k, std::move (m), sr, f); ++got; }
+        }
+        if (got > 0) { buildAudio (true); setStatus ("STEMS READY - PICK ONE"); return; }
+    }
+
+    String msg;
+    if (! started)
+        msg = "Stem separation uses the free Demucs program, which isn't installed on this computer.\n\n"
+              "Install it once:\n1. Install Python from python.org (tick \"Add Python to PATH\").\n"
+              "2. Open Command Prompt and run:   pip install demucs\n3. Press SEPARATE STEMS again.\n\n"
+              "Alternative: split the song with FL Studio's own stem separation, then drop the stem files onto this plugin.";
+    else
+        msg = "Demucs started but did not finish correctly.\n\nLast output:\n" + log.getLastCharacters (500);
+    setStatus ("STEM SEPARATION FAILED");
+    MessageManager::callAsync ([msg] { AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Stem separation", msg); });
+}
+
+// =====================================================================================================
+//  audio thread
+// =====================================================================================================
+void SP1200Processor::pushEvent (int type, int pad, float vel)
+{
+    int s1, n1, s2, n2;
+    fifo.prepareToWrite (1, s1, n1, s2, n2);
+    if (n1 > 0) { auto& e = events[(size_t) s1]; e.type = type; e.pad = pad; e.vel = vel; fifo.finishedWrite (1); }
+}
+
+bool SP1200Processor::chopRange (double dur, int pad, double& s, double& e) const
+{
+    const double p = chops[(size_t) pad].load();
+    if (p < 0 || dur <= 0) return false;
+    double nx = dur;
+    for (auto& c : chops) { const double v = c.load(); if (v > p + 1e-4 && v < nx) nx = v; }
+    s = p;
+    e = (int) param ("playmode") == 0 ? dur : jmin (nx, p + kMaxChop);
+    return e > s;
+}
+
+bool SP1200Processor::memOk (double dur, int pad) const
+{
+    if (param ("nomem") > 0.5f || (int) param ("playmode") == 0) return true;
     double cum = 0;
-    for (int i = 0; i <= pad; ++i) { double s, e; if (chopRange (i, s, e)) cum += e - s; }
+    for (int i = 0; i <= pad; ++i)
+    {
+        const double p = chops[(size_t) i].load(); if (p < 0) continue;
+        double nx = dur;
+        for (auto& c : chops) { const double v = c.load(); if (v > p + 1e-4 && v < nx) nx = v; }
+        cum += jmin (nx, p + kMaxChop) - p;
+    }
     return cum <= kMem;
 }
 
-void SP1200Processor::trigger (int pad, float vel, bool gated)
+void SP1200Processor::trigger (const Audio& a, int pad, float vel)
 {
-    double s, e; if (! chopRange (pad, s, e) || ! memOk (pad)) return;
+    if (pad < 0 || pad >= kPads) return;
+    double s, e;
+    if (! chopRange (a.dur, pad, s, e) || ! memOk (a.dur, pad)) return;
+
+    int st = (int) param ("stem");
+    if (st < 0 || st >= kStems || a.conv->buf[(size_t) st].empty()) st = 0;
+
+    const double keyS = param ("keyshift"), pt = padTune[(size_t) pad].load();
+    const double Pg = std::pow (2.0, (keyS + pt) / 12.0);
+    const double T = hostBpm / jmax (1.0, sbpmEff.load());
+    const bool keep = param ("keepstretch") > 0.5f;
+    const double Skey = jlimit (0.25, 4.0, T / std::pow (2.0, keyS / 12.0));
+    bool useStr = false; double rate = T * Pg;                      // tape-style when 'keep pitch' is off
+    if (keep)
+    {
+        rate = Pg;                                                  // pitch stays right even while a new stretch is still rendering
+        if (a.S != 1.0 && std::abs (a.S - Skey) <= 0.003 * Skey && ! a.str[(size_t) st].empty()) useStr = true;
+    }
+    const auto& buf = useStr ? a.str[(size_t) st] : a.conv->buf[(size_t) st];
+    if (buf.size() < 8) return;
+    const double scale = useStr ? 1.0 / a.S : 1.0;
+
+    // release what this note replaces
     const bool mono = param ("mono") > 0.5f;
     const float relStep = (float) (1.0 / (0.003 * outSR));
-    for (auto& v : voices) if (v.on && ! v.rel && (mono || v.pad == pad)) { v.rel = true; v.relGain = 1; v.relStep = relStep; }
+    for (auto& v : voices) if (v.on && ! v.rel && (mono || v.pad == pad)) { v.rel = true; v.relGain = 1.f; v.relStep = relStep; }
+
+    Voice nv;
+    nv.on = true; nv.pad = pad; nv.stem = st; nv.useStr = useStr; nv.srcScale = useStr ? a.S : 1.0;
+    nv.pos = s * kSR * scale; nv.end = jmin (e * kSR * scale, (double) buf.size() - 2.0);
+    if (nv.pos >= nv.end) return;
+    nv.step = rate * kSR / outSR;
+    nv.gain = vel * padLevel[(size_t) pad].load() * 1.25f * param ("level") * 0.8f;
+    nv.noiseAmp = (float) std::pow (10.0, (-90.0 + 40.0 * (double) param ("noise")) / 20.0) * 0.5f;
+    nv.age = ++counter;
+    const double dec = padDecay[(size_t) pad].load();
+    if (dec < 0.995)
+    {
+        const double durOut = jmin ((nv.end - nv.pos) / nv.step, kMaxChop * outSR);
+        nv.dcoef = (float) std::pow (0.001, 1.0 / jmax (100.0, durOut * dec * dec));
+    }
+
     Voice* slot = nullptr;
     for (auto& v : voices) if (! v.on) { slot = &v; break; }
     if (slot == nullptr) { slot = &voices[0]; for (auto& v : voices) if (v.age < slot->age) slot = &v; }
-    const double Pg = std::pow (2.0, semisNow() / 12.0), T = hostBpm / jmax (1.0, (double) param ("sbpm"));
-    const bool keep = param ("keepstretch") > 0.5f; const double Sw = T / Pg;
-    int st = (int) param ("stem"); if (procs[(size_t) st].empty()) st = 0;
-    const bool useStr = keep && std::abs (Sw - 1.0) > 0.002 && ! stretched[(size_t) st].empty() && std::abs (curS - Sw) < 0.003 * Sw;
-    const double rate = useStr ? Pg : (keep && std::abs (Sw - 1.0) <= 0.002 ? Pg : T * Pg);   // tape-style fallback while a stretch is pending
-    const double posScale = useStr ? 1.0 / curS : 1.0;
-    const auto& bufUsed = useStr ? stretched[(size_t) st] : procs[(size_t) st];
-    Voice v; v.on = true; v.pad = pad; v.stem = st; v.useStretch = useStr; v.gated = gated; v.pos = s * kSR * posScale; v.end = jmin (e * kSR * posScale, (double) bufUsed.size() - 1);
-    v.noiseAmp = (float) std::pow (10.0, (-90.0 + 40.0 * param ("noise")) / 20.0) * 0.5f;
-    v.step = rate * kSR / outSR; v.gain = vel; v.age = ++counter;
-    const double dec = param ("decay");
-    if (dec < 0.995) { double durOut = (v.end - v.pos) / v.step; v.dcoef = (float) std::pow (0.001, 1.0 / jmax (100.0, durOut * dec * dec)); }
-    *slot = v;
+    *slot = nv;
 }
 
 void SP1200Processor::releasePad (int pad)
 {
-    if (param ("gate") < 0.5f && param ("trigmode") < 0.5f) return;
-    for (auto& v : voices) if (v.on && v.gated && v.pad == pad && ! v.rel) { v.rel = true; v.relGain = 1; v.relStep = (float) (1.0 / (0.008 * outSR)); }
+    if ((int) param ("playmode") == 2) return;                      // one-shot plays to the end
+    for (auto& v : voices)
+        if (v.on && v.pad == pad && ! v.rel) { v.rel = true; v.relGain = 1.f; v.relStep = (float) (1.0 / (0.008 * outSR)); }
 }
 
-void SP1200Processor::renderVoices (AudioBuffer<float>& b, int from, int to)
+void SP1200Processor::renderVoices (const Audio& a, AudioBuffer<float>& b, int from, int to)
 {
-    float* L = b.getWritePointer (0); float* R = b.getWritePointer (1);
-    const float a = 1.0f - std::exp (-2.0f * MathConstants<float>::pi * 11000.0f / (float) outSR); // 2-pole output filter
+    float* L = b.getWritePointer (0);
+    float* R = b.getNumChannels() > 1 ? b.getWritePointer (1) : L;
+    const float lpA = 1.0f - std::exp (-2.0f * MathConstants<float>::pi * 11000.0f / (float) outSR);   // output filter
     for (auto& v : voices)
     {
         if (! v.on) continue;
-        const auto& pr = v.useStretch ? stretched[(size_t) v.stem] : procs[(size_t) v.stem]; if (pr.empty()) { v.on = false; continue; }
+        const auto& pr = v.useStr ? a.str[(size_t) v.stem] : a.conv->buf[(size_t) v.stem];
+        if (pr.size() < 8) { v.on = false; continue; }
         for (int i = from; i < to; ++i)
         {
             if (v.pos >= v.end) { v.on = false; break; }
             const size_t ip = (size_t) v.pos; const float fr = (float) (v.pos - (double) ip);
-            const float s = pr[ip] * (1.f - fr) + pr[std::min (ip + 1, pr.size() - 1)] * fr;
-            v.lp1 += a * (s - v.lp1); v.lp2 += a * (v.lp1 - v.lp2);
-            rng = rng * 1664525u + 1013904223u; const float nz = ((float) (rng >> 8) / 8388608.f - 1.f) * v.noiseAmp;
-            float o = (v.lp2 * v.gain + nz) * v.env * (float) std::min (1.0, (v.end - v.pos) / 104.0);
+            const float smp = pr[ip] * (1.f - fr) + pr[jmin (ip + 1, pr.size() - 1)] * fr;
+            v.lp1 += lpA * (smp - v.lp1); v.lp2 += lpA * (v.lp1 - v.lp2);
+            rng = rng * 1664525u + 1013904223u;
+            const float nz = ((float) (rng >> 8) / 8388608.f - 1.f) * v.noiseAmp;
+            float o = (v.lp2 * v.gain + nz * v.gain) * v.env * (float) std::min (1.0, (v.end - v.pos) / 104.0);
             v.env *= v.dcoef;
-            if (v.rel) { v.relGain -= v.relStep; if (v.relGain <= 0) { v.on = false; break; } o *= v.relGain; }
-            L[i] += o * 0.8f; R[i] += o * 0.8f; v.pos += v.step;
+            if (v.rel) { v.relGain -= v.relStep; if (v.relGain <= 0.f) { v.on = false; break; } o *= v.relGain; }
+            L[i] += o; R[i] += o; v.pos += v.step;
         }
     }
 }
 
 void SP1200Processor::processBlock (AudioBuffer<float>& buf, MidiBuffer& midi)
 {
+    ScopedNoDenormals noDenormals;
     buf.clear();
-    ScopedTryLock sl (lock);
-    if (! sl.isLocked() || procs[0].empty()) return;
-    hostBpm = param ("hostbpm");
-    if (auto* ph = getPlayHead()) if (auto pos = ph->getPosition()) if (auto b = pos->getBpm()) hostBpm = *b;
-    wantS = stretchTarget();
-    if (std::abs (wantS - lastReqS) > 0.003 * lastReqS)
+
+    std::shared_ptr<const Audio> a;
+    { const SpinLock::ScopedLockType sl (audioLock); a = audio; }
+    if (a.get() != lastAudio) { for (auto& v : voices) v.on = false; lastAudio = a.get(); }
+
+    double hb = param ("hostbpm");
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+            if (auto b = pos->getBpm()) hb = *b;
+    hostBpm = hb; hostBpmA.store (hb);
+
+    auto allOff = [this] { for (auto& v : voices) v.on = false; };
+    auto on = [&] (int pad, float vel) { if (a != nullptr) trigger (*a, pad, vel); selPad.store (pad); };
+
+    // events from the on-screen pads
     {
-        const auto now = Time::getMillisecondCounter();
-        if (changedAt == 0 || std::abs (wantS - curS) > 0.003 * curS) { if (changedAt == 0) changedAt = now; }
-        if (now - changedAt > 400) { lastReqS = wantS; changedAt = 0; triggerAsyncUpdate(); }
+        const int n = fifo.getNumReady();
+        if (n > 0)
+        {
+            int s1, n1, s2, n2; fifo.prepareToRead (n, s1, n1, s2, n2);
+            auto handle = [&] (const Ev& e) { if (e.type == 1) on (e.pad, e.vel); else if (e.type == 2) releasePad (e.pad); else if (e.type == 3) allOff(); };
+            for (int i = 0; i < n1; ++i) handle (events[(size_t) (s1 + i)]);
+            for (int i = 0; i < n2; ++i) handle (events[(size_t) (s2 + i)]);
+            fifo.finishedRead (n1 + n2);
+        }
     }
-    else changedAt = 0;
+
     int pos = 0;
-    for (auto m : midi)
+    const int base = (int) param ("basenote"), total = buf.getNumSamples();
+    for (const auto m : midi)
     {
-        renderVoices (buf, pos, m.samplePosition); pos = m.samplePosition;
-        auto msg = m.getMessage(); const int pad = msg.getNoteNumber() - (int) param ("basenote");
-        if (pad < 0 || pad > 31) continue;
-        if (msg.isNoteOn()) trigger (pad, msg.getFloatVelocity(), true);
+        const int at = jlimit (0, total, m.samplePosition);
+        if (a != nullptr) renderVoices (*a, buf, pos, at);
+        pos = at;
+        const auto msg = m.getMessage();
+        if (msg.isAllNotesOff() || msg.isAllSoundOff()) { allOff(); continue; }
+        const int pad = msg.getNoteNumber() - base;
+        if (pad < 0 || pad >= kPads) continue;
+        if (msg.isNoteOn()) on (pad, msg.getFloatVelocity());
         else if (msg.isNoteOff()) releasePad (pad);
     }
-    const int pv = previewPad.exchange (-1);
-    if (pv >= 0) trigger (pv, 1.f, false);
-    renderVoices (buf, pos, buf.getNumSamples());
+    if (a != nullptr) renderVoices (*a, buf, pos, total);
+
+    // live info for the display
+    for (int i = 0; i < kVoices; ++i)
+    {
+        const auto& v = voices[(size_t) i];
+        const bool live = v.on && ! v.rel;
+        voicePad[(size_t) i].store (live ? v.pad : -1);
+        voicePos[(size_t) i].store (live ? v.pos / kSR * v.srcScale : 0.0);
+    }
 }
 
-// ---- state
+// =====================================================================================================
+//  state
+// =====================================================================================================
+static String joinD (const std::array<std::atomic<double>, 32>& a, int dp)
+{ String s; for (auto& v : a) s << String (v.load(), dp) << ","; return s; }
+static String joinF (const std::array<std::atomic<float>, 32>& a)
+{ String s; for (auto& v : a) s << String (v.load(), 3) << ","; return s; }
+
 void SP1200Processor::getStateInformation (MemoryBlock& dest)
 {
     auto xml = apvts.copyState().createXml();
-    { ScopedLock sl (lock); xml->setAttribute ("file", filePath.getFullPathName()); String c; for (auto v : chops) c << String (v, 4) << ","; xml->setAttribute ("chops", c); }
+    if (xml == nullptr) return;
+    {
+        const ScopedLock sl (uiLock);
+        xml->setAttribute ("file", filePath.getFullPathName());
+        for (int k = 1; k < kStems; ++k) xml->setAttribute ("stem" + String (k), stemPath[(size_t) k].getFullPathName());
+    }
+    xml->setAttribute ("chops", joinD (chops, 4));
+    xml->setAttribute ("ptune", joinF (padTune));
+    xml->setAttribute ("pdecay", joinF (padDecay));
+    xml->setAttribute ("plevel", joinF (padLevel));
     copyXmlToBinary (*xml, dest);
 }
 
 void SP1200Processor::setStateInformation (const void* data, int size)
 {
-    if (auto xml = getXmlFromBinary (data, size))
+    auto xml = getXmlFromBinary (data, size);
+    if (xml == nullptr) return;
+    apvts.replaceState (ValueTree::fromXml (*xml));
+
+    auto parse = [] (const String& s) { return StringArray::fromTokens (s, ",", ""); };
+    { auto t = parse (xml->getStringAttribute ("chops")); for (int i = 0; i < kPads && i < t.size(); ++i) chops[(size_t) i].store (t[i].getDoubleValue()); }
+    { auto t = parse (xml->getStringAttribute ("ptune"));  for (int i = 0; i < kPads && i < t.size(); ++i) padTune[(size_t) i].store (t[i].getFloatValue()); }
+    { auto t = parse (xml->getStringAttribute ("pdecay")); for (int i = 0; i < kPads && i < t.size(); ++i) padDecay[(size_t) i].store (t[i].getFloatValue()); }
+    { auto t = parse (xml->getStringAttribute ("plevel")); for (int i = 0; i < kPads && i < t.size(); ++i) padLevel[(size_t) i].store (t[i].getFloatValue()); }
+    sbpmEff.store ((double) param ("sbpm"));
+
+    const File mainFile (xml->getStringAttribute ("file"));
+    std::array<File, kStems> stems;
+    for (int k = 1; k < kStems; ++k) stems[(size_t) k] = File (xml->getStringAttribute ("stem" + String (k)));
+    if (! mainFile.existsAsFile()) return;
+
+    post ("LOADING PROJECT", [this, mainFile, stems]
     {
-        apvts.replaceState (ValueTree::fromXml (*xml));
-        File f (xml->getStringAttribute ("file"));
-        if (f.existsAsFile() && loadFile (f, false))
+        double sr = 44100.0;
+        auto m = readMono (mainFile, sr);
+        if (m.empty()) { setStatus ("SAMPLE FILE NOT FOUND"); return; }
+        setMain (std::move (m), sr, mainFile, false);
+        bool any = false;
+        for (int k = 1; k < kStems; ++k)
         {
-            auto t = StringArray::fromTokens (xml->getStringAttribute ("chops"), ",", "");
-            ScopedLock sl (lock); for (int i = 0; i < 32 && i < t.size(); ++i) chops[(size_t) i] = t[i].getDoubleValue();
+            if (! stems[(size_t) k].existsAsFile()) continue;
+            double sr2 = 44100.0; auto s = readMono (stems[(size_t) k], sr2);
+            if (! s.empty()) { addStem (k, std::move (s), sr2, stems[(size_t) k]); any = true; }
         }
-    }
+        if (any) buildAudio (true);
+    });
 }
 
 AudioProcessorEditor* SP1200Processor::createEditor() { return new SP1200Editor (*this); }

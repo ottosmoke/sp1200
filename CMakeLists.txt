@@ -17,8 +17,8 @@ juce_add_plugin(SP1200Chopper
     PRODUCT_NAME "SP1200 Chopper"
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
-target_sources(SP1200Chopper PRIVATE Source/PluginProcessor.cpp Source/PluginProcessor.h Source/PluginEditor.h)
-target_compile_definitions(SP1200Chopper PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_sources(SP1200Chopper PRIVATE Source/PluginProcessor.cpp Source/PluginProcessor.h Source/PluginEditor.h Source/Dsp.h)
+target_compile_definitions(SP1200Chopper PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(SP1200Chopper
     PRIVATE juce::juce_audio_utils juce::juce_audio_formats
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)

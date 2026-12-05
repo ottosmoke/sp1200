@@ -1,0 +1,416 @@
+#pragma once
+// Plain C++17 analysis / DSP code (no JUCE dependency, so it can be unit tested on its own).
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <numeric>
+#include <vector>
+
+namespace sp
+{
+constexpr double kPi = 3.14159265358979323846;
+
+// ------------------------------------------------------------------ FFT (radix-2, split re/im)
+struct FFT
+{
+    explicit FFT (int n_) : n (n_), cs ((size_t) n_ / 2), sn ((size_t) n_ / 2)
+    {
+        for (int i = 0; i < n / 2; ++i) { cs[(size_t) i] = (float) std::cos (-2.0 * kPi * i / n); sn[(size_t) i] = (float) std::sin (-2.0 * kPi * i / n); }
+    }
+    void run (float* re, float* im) const
+    {
+        for (int i = 1, j = 0; i < n; ++i)
+        {
+            int bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) { std::swap (re[i], re[j]); std::swap (im[i], im[j]); }
+        }
+        for (int len = 2; len <= n; len <<= 1)
+        {
+            const int half = len / 2, step = n / len;
+            for (int i = 0; i < n; i += len)
+                for (int j = 0; j < half; ++j)
+                {
+                    const float wr = cs[(size_t) (j * step)], wi = sn[(size_t) (j * step)];
+                    const int a = i + j, b = i + j + half;
+                    const float tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - tr; im[b] = im[a] - ti;
+                    re[a] += tr;        im[a] += ti;
+                }
+        }
+    }
+    int n; std::vector<float> cs, sn;
+};
+
+// ------------------------------------------------------------------ onset strength envelope
+struct Flux
+{
+    std::vector<float> o;      // onset strength per frame (local mean removed, >= 0)
+    double rate = 0;           // frames per second
+    double offsetSec = 0;      // time(i) = i / rate + offsetSec  (position of the transient the frame reports)
+    bool empty() const { return o.empty(); }
+    double time (double i) const { return i / rate + offsetSec; }
+};
+
+inline Flux onsetEnvelope (const std::vector<float>& m, double sr)
+{
+    Flux f;
+    const int N = 512;
+    const int hop = std::max (64, (int) std::lround (sr / 172.0));
+    f.rate = sr / hop;
+    f.offsetSec = -0.008;
+    if (m.size() < (size_t) N * 4) return f;
+
+    FFT fft (N);
+    std::vector<float> win ((size_t) N), re ((size_t) N), im ((size_t) N);
+    for (int i = 0; i < N; ++i) win[(size_t) i] = 0.5f - 0.5f * (float) std::cos (2.0 * kPi * i / N);
+    const int kmin = 2, kmax = std::min (N / 2 - 1, (int) (9000.0 * N / sr));
+    const size_t frames = (m.size() - (size_t) N) / (size_t) hop + 1;
+    std::vector<float> flux (frames, 0.f), prev ((size_t) kmax + 1, 0.f);
+
+    for (size_t fr = 0; fr < frames; ++fr)
+    {
+        const size_t s0 = fr * (size_t) hop;
+        for (int j = 0; j < N; ++j) { re[(size_t) j] = m[s0 + (size_t) j] * win[(size_t) j]; im[(size_t) j] = 0.f; }
+        fft.run (re.data(), im.data());
+        float acc = 0.f;
+        for (int k = kmin; k <= kmax; ++k)
+        {
+            const float mag = std::sqrt (re[(size_t) k] * re[(size_t) k] + im[(size_t) k] * im[(size_t) k]);
+            const float lm = std::log1p (mag);
+            const float d = lm - prev[(size_t) k];
+            if (d > 0.f) acc += d;
+            prev[(size_t) k] = lm;
+        }
+        flux[fr] = acc;
+    }
+
+    // remove local mean (~0.35 s) and half-wave rectify
+    const int w = std::max (3, (int) (f.rate * 0.35));
+    std::vector<double> cum (frames + 1, 0.0);
+    for (size_t i = 0; i < frames; ++i) cum[i + 1] = cum[i] + flux[i];
+    f.o.assign (frames, 0.f);
+    for (size_t i = 0; i < frames; ++i)
+    {
+        const size_t a = i > (size_t) w ? i - (size_t) w : 0, b = std::min (frames, i + (size_t) w + 1);
+        const double mean = (cum[b] - cum[a]) / (double) (b - a);
+        f.o[i] = (float) std::max (0.0, flux[i] - mean * 1.0);
+    }
+    return f;
+}
+
+inline double interpAt (const std::vector<float>& v, double x)
+{
+    if (x < 0 || v.size() < 2 || x >= (double) v.size() - 1) return 0.0;
+    const size_t i = (size_t) x; const double fr = x - (double) i;
+    return v[i] * (1.0 - fr) + v[i + 1] * fr;
+}
+
+inline std::vector<float> smooth3 (const std::vector<float>& o)
+{
+    std::vector<float> s (o.size(), 0.f);
+    for (size_t i = 1; i + 1 < o.size(); ++i) s[i] = 0.25f * o[i - 1] + 0.5f * o[i] + 0.25f * o[i + 1];
+    return s;
+}
+
+// ------------------------------------------------------------------ tempo
+struct Tempo { double bpm = 120.0, phaseSec = 0.0; bool ok = false; };
+
+// best beat phase (in frames) for a given period in frames; returns score
+inline double bestPhase (const std::vector<float>& s, double P, double& phaseOut)
+{
+    double best = -1.0, bp = 0.0;
+    for (double ph = 0.0; ph < P; ph += 0.5)
+    {
+        double sum = 0.0; int cnt = 0;
+        for (double x = ph; x < (double) s.size() - 1; x += P) { sum += interpAt (s, x); ++cnt; }
+        if (cnt > 0) sum /= cnt;
+        if (sum > best) { best = sum; bp = ph; }
+    }
+    phaseOut = bp;
+    return best;
+}
+
+inline Tempo analyseTempo (const Flux& f, double lo = 75.0, double hi = 150.0)
+{
+    Tempo t;
+    if (f.o.size() < (size_t) (f.rate * 6)) return t;
+    const auto s = smooth3 (f.o);
+    const size_t N = s.size();
+
+    const int lagMin = std::max (2, (int) std::floor (f.rate * 60.0 / 230.0)), lagMax = (int) std::ceil (f.rate * 60.0 / 45.0);
+    std::vector<double> ac ((size_t) lagMax * 4 + 4, 0.0);
+    const int maxLag = (int) std::min<size_t> (ac.size() - 2, N / 2);
+    for (int l = lagMin; l <= maxLag; ++l)
+    {
+        double sum = 0.0;
+        for (size_t i = 0; i + (size_t) l < N; ++i) sum += (double) s[i] * s[i + (size_t) l];
+        ac[(size_t) l] = sum / (double) (N - (size_t) l);
+    }
+    auto at = [&] (int l) { return l <= maxLag ? ac[(size_t) l] : 0.0; };
+
+    double bestScore = -1.0; int bestLag = lagMin;
+    for (int l = lagMin; l <= std::min (lagMax, maxLag); ++l)
+    {
+        const double bpm = 60.0 * f.rate / l;
+        const double prior = std::exp (-0.5 * std::pow (std::log2 (bpm / 105.0) / 0.7, 2.0));
+        const double sc = (at (l) + 0.5 * at (2 * l) + 0.25 * at (4 * l)) * prior;
+        if (sc > bestScore) { bestScore = sc; bestLag = l; }
+    }
+    double lagF = bestLag;
+    if (bestLag > lagMin && bestLag < maxLag)
+    {
+        const double a = ac[(size_t) bestLag - 1], b = ac[(size_t) bestLag], c = ac[(size_t) bestLag + 1], d = a - 2 * b + c;
+        if (d != 0.0) lagF += 0.5 * (a - c) / d;
+    }
+    double bpm = 60.0 * f.rate / lagF;
+    while (bpm < lo) bpm *= 2.0;
+    while (bpm >= hi) bpm *= 0.5;
+
+    // refine bpm + phase with a comb of beats over the whole sample
+    double bestB = bpm, bestPh = 0.0, bestSc = -1.0;
+    for (int k = -50; k <= 50; ++k)
+    {
+        const double b = bpm * (1.0 + 0.0004 * k);
+        const double P = 60.0 / b * f.rate;
+        double ph; const double sc = bestPhase (s, P, ph);
+        if (sc > bestSc) { bestSc = sc; bestB = b; bestPh = ph; }
+    }
+    t.bpm = bestB; t.phaseSec = f.time (bestPh); t.ok = true;
+    return t;
+}
+
+// ------------------------------------------------------------------ onsets
+struct Onset { double t; float strength; };
+
+inline std::vector<Onset> pickOnsets (const Flux& f, double thrStd = 0.5)
+{
+    std::vector<Onset> out;
+    const auto& o = f.o; if (o.size() < 5) return out;
+    double mean = 0, sq = 0; for (auto v : o) { mean += v; sq += (double) v * v; }
+    mean /= (double) o.size(); const double sd = std::sqrt (std::max (0.0, sq / (double) o.size() - mean * mean));
+    const double thr = mean + thrStd * sd;
+    for (size_t i = 2; i + 2 < o.size(); ++i)
+        if (o[i] > thr && o[i] >= o[i - 1] && o[i] > o[i + 1] && o[i] >= o[i - 2] && o[i] > o[i + 2])
+            out.push_back ({ std::max (0.0, f.time ((double) i) - 0.003), o[i] });
+    return out;
+}
+
+inline void fillEvenly (std::vector<double>& t, double dur, int n)
+{
+    for (int i = 0; (int) t.size() < n && i < n * 4; ++i)
+    {
+        const double c = dur * (i + 0.5) / n;
+        bool near = false; for (double x : t) if (std::abs (x - c) < 0.05) { near = true; break; }
+        if (! near && c < dur - 0.05) t.push_back (c);
+    }
+}
+
+// n hits spread over the whole sample (strongest onsets first, with a minimum spacing that relaxes until n are found)
+inline std::vector<double> findSamples (const Flux& f, double dur, int n)
+{
+    auto on = pickOnsets (f, 0.3);
+    std::sort (on.begin(), on.end(), [] (const Onset& a, const Onset& b) { return a.strength > b.strength; });
+    std::vector<double> sel;
+    double gap = std::max (0.12, dur / (2.0 * n));
+    for (int pass = 0; pass < 6 && (int) sel.size() < n; ++pass, gap *= 0.5)
+        for (const auto& o : on)
+        {
+            if ((int) sel.size() >= n) break;
+            bool ok = true; for (double x : sel) if (std::abs (x - o.t) < std::max (0.06, gap)) { ok = false; break; }
+            if (ok) sel.push_back (o.t);
+        }
+    if ((int) sel.size() < n) fillEvenly (sel, dur, n);
+    std::sort (sel.begin(), sel.end());
+    return sel;
+}
+
+// grid of beats (phase found for the given bpm), snapped to nearby onsets. beatsPerSlice <= 0 : automatic (fits n slices into the sample)
+inline std::vector<double> beatChops (const Flux& f, double bpm, double dur, int n, double beatsPerSlice, double* usedBeats = nullptr)
+{
+    std::vector<double> out;
+    if (f.o.size() < 16 || bpm < 20) return out;
+    const auto s = smooth3 (f.o);
+    const double B = 60.0 / bpm, P = B * f.rate;
+    double ph; bestPhase (s, P, ph);
+    double t0 = f.time (ph);                                          // a beat position near the start
+    const auto on = pickOnsets (f, 0.3);
+    {   // nudge the grid onto the real hit positions (median offset of nearby onsets)
+        std::vector<double> err;
+        for (double t = t0; t < dur; t += B)
+        {
+            double best = 1e9; for (const auto& o : on) if (std::abs (o.t - t) < std::abs (best)) best = o.t - t;
+            if (std::abs (best) < 0.04) err.push_back (best);
+        }
+        if (err.size() >= 4) { std::nth_element (err.begin(), err.begin() + (long) err.size() / 2, err.end()); t0 += err[err.size() / 2]; }
+    }
+    auto beatT = [&] (double idx) { return t0 + idx * B; };
+
+    const double firstOn = on.empty() ? 0.0 : std::min_element (on.begin(), on.end(), [] (const Onset& a, const Onset& b) { return a.t < b.t; })->t;
+    double j0 = std::ceil ((firstOn - 0.3 * B - t0) / B - 1e-9);
+    if (j0 < 0) j0 = 0;
+
+    double L = beatsPerSlice;
+    if (L <= 0)
+    {
+        const double total = (dur - beatT (j0)) / B;
+        static const double cand[] = { 16, 8, 4, 2, 1, 0.5, 0.25 };
+        L = 0.25;
+        for (double c : cand) if (c * n <= total) { L = c; break; }
+    }
+    if (usedBeats) *usedBeats = L;
+
+    std::vector<double> idx;
+    double first = j0;
+    if (L >= 2.0)
+    {
+        const int lenB = (int) std::lround (L);
+        double bestS = -1; int bestR = 0;
+        for (int r = 0; r < lenB; ++r)
+        {
+            double sum = 0; int cnt = 0;
+            for (double j = j0 + r; beatT (j) < dur - 0.05; j += lenB) { sum += interpAt (s, (beatT (j) - f.offsetSec) * f.rate); ++cnt; }
+            if (cnt) sum /= cnt;
+            if (sum > bestS) { bestS = sum; bestR = r; }
+        }
+        if (bestR > 0 && (int) idx.size() < n) idx.push_back (j0);
+        first = j0 + bestR;
+    }
+    for (int i = 0; (int) idx.size() < n; ++i)
+    {
+        const double j = first + i * L;
+        if (beatT (j) >= dur - 0.05) break;
+        idx.push_back (j);
+    }
+
+    for (double j : idx)
+    {
+        double t = beatT (j), best = t, bd = std::min (0.05, 0.25 * L * B);
+        for (const auto& o : on) if (std::abs (o.t - t) < bd) { bd = std::abs (o.t - t); best = o.t; }
+        best = std::max (0.0, std::min (dur - 0.02, best));
+        if (out.empty() || best > out.back() + 0.01) out.push_back (best);
+    }
+    return out;
+}
+
+inline std::vector<double> randomChops (double dur, int n, uint32_t seed)
+{
+    std::vector<double> t; uint32_t r = seed ? seed : 1u;
+    auto rnd = [&] { r = r * 1664525u + 1013904223u; return (double) (r >> 8) / 16777216.0; };
+    int guard = 0;
+    while ((int) t.size() < n && guard++ < n * 200)
+    {
+        const double v = rnd() * std::max (0.0, dur - 0.1); bool ok = true;
+        for (double x : t) if (std::abs (x - v) <= 0.12) { ok = false; break; }
+        if (ok) t.push_back (v);
+    }
+    std::sort (t.begin(), t.end());
+    return t;
+}
+
+// ------------------------------------------------------------------ key (chromagram + Krumhansl profiles)
+struct Key { int root = 0; bool minor = false; };
+
+inline Key detectKey (const std::vector<float>& m, double sr)
+{
+    Key key;
+    const int d = 4; const double sr2 = sr / d;
+    const size_t len = std::min<size_t> (m.size(), (size_t) (sr * 40)), st = (m.size() - len) / 2;
+    std::vector<float> x (len / (size_t) d);
+    if (x.size() < 16384) return key;
+    for (size_t i = 0; i < x.size(); ++i) { float s = 0; for (int j = 0; j < d; ++j) s += m[st + i * (size_t) d + (size_t) j]; x[i] = s / (float) d; }
+
+    const int N = 8192; std::vector<float> w ((size_t) N);
+    for (int i = 0; i < N; ++i) w[(size_t) i] = 0.5f - 0.5f * (float) std::cos (2.0 * kPi * i / N);
+    double ch[12] = {};
+    for (size_t fr = 0; fr + (size_t) N <= x.size(); fr += (size_t) N * 2)
+        for (int note = 36; note < 84; ++note)
+        {
+            const double fq = 440.0 * std::pow (2.0, (note - 69) / 12.0), co = 2.0 * std::cos (2.0 * kPi * fq / sr2);
+            double s1 = 0, s2 = 0;
+            for (int i = 0; i < N; ++i) { const double s0 = (double) x[fr + (size_t) i] * w[(size_t) i] + co * s1 - s2; s2 = s1; s1 = s0; }
+            ch[note % 12] += std::sqrt (std::max (0.0, s1 * s1 + s2 * s2 - co * s1 * s2));
+        }
+    static const double MJ[12] = { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
+    static const double MN[12] = { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
+    double ma = 0; for (double v : ch) ma += v / 12;
+    double best = -9;
+    for (int r = 0; r < 12; ++r)
+        for (int mn = 0; mn < 2; ++mn)
+        {
+            const double* p = mn ? MN : MJ; double pm = 0; for (int i = 0; i < 12; ++i) pm += p[i] / 12;
+            double nu = 0, da = 0, db = 0;
+            for (int i = 0; i < 12; ++i) { const double u = ch[(i + r) % 12] - ma, v = p[i] - pm; nu += u * v; da += u * u; db += v * v; }
+            const double sc = nu / std::sqrt (da * db + 1e-12);
+            if (sc > best) { best = sc; key.root = r; key.minor = mn == 1; }
+        }
+    return key;
+}
+
+// ------------------------------------------------------------------ WSOLA time stretch (S > 1 = faster/shorter, pitch unchanged)
+inline std::vector<float> wsola (const std::vector<float>& x, double S)
+{
+    const int N = 1024, Hs = 256, D = 64;
+    std::vector<float> w ((size_t) N);
+    for (int i = 0; i < N; ++i) w[(size_t) i] = 0.5f - 0.5f * (float) std::cos (2.0 * kPi * i / N);
+    const size_t nOut = (size_t) ((double) x.size() / S);
+    std::vector<float> y (nOut + (size_t) N, 0.f);
+    if (x.size() < (size_t) N * 2) { y.resize (nOut); return y; }
+    long prev = 0;
+    for (long k = 0, o = 0; (size_t) o < nOut; ++k, o += Hs)
+    {
+        long a = (long) std::llround ((double) k * Hs * S);
+        if (k > 0)
+        {
+            const long ref = prev + Hs; double bestC = -1e30; long bo = 0;
+            for (long dd = -D; dd <= D; dd += 4)
+            {
+                const long c = a + dd; if (c < 0 || c + N >= (long) x.size() || ref + N >= (long) x.size()) continue;
+                double sum = 0; for (int i = 0; i < N - Hs; i += 4) sum += (double) x[(size_t) (c + i)] * x[(size_t) (ref + i)];
+                if (sum > bestC) { bestC = sum; bo = dd; }
+            }
+            a += bo;
+        }
+        if (a < 0) a = 0;
+        if (a + N >= (long) x.size()) break;
+        for (int i = 0; i < N; ++i) y[(size_t) (o + i)] += x[(size_t) (a + i)] * w[(size_t) i];
+        prev = a;
+    }
+    for (auto& v : y) v *= 0.5f;
+    y.resize (nOut);
+    return y;
+}
+
+// ------------------------------------------------------------------ SP-1200 style converter
+// input gain -> 4-pole input filter -> nearest-sample decimation to 26.04 kHz -> 12-bit rounding.
+// cr (0..1): widens the filter (more aliasing), adds drive, and above 0.5 lowers the bit depth.
+inline std::vector<float> convert (const std::vector<float>& in, double sr, bool crunch, float cr, float inGain, double outSR = 26040.0)
+{
+    std::vector<float> out;
+    if (in.empty()) return out;
+    const double a = 1.0 - std::exp (-2.0 * kPi * 10000.0 * (1.0 + 0.6 * cr) / sr);
+    const float dr = 1.f + 0.8f * cr;
+    const float lv = cr <= 0.5f ? 2047.f : 2047.f * std::pow (2.f, -(cr - 0.5f) * 8.f);
+    const double step = sr / outSR;
+    out.assign ((size_t) ((double) in.size() / step), 0.f);
+    double next = 0; float y[4] = { 0, 0, 0, 0 }; size_t o = 0;
+    for (size_t i = 0; i < in.size() && o < out.size(); ++i)
+    {
+        float x = in[i] * inGain;
+        for (int k = 0; k < 4; ++k) { y[k] += (float) a * (x - y[k]); x = y[k]; }
+        if ((double) i >= next)
+        {
+            if (crunch)
+            {
+                x = std::max (-1.f, std::min (1.f, x));
+                x += cr * (std::tanh (x * dr) / std::tanh (dr) - x);
+                x = std::round (x * lv) / (lv + 1.f);
+            }
+            out[o++] = x; next += step;
+        }
+    }
+    return out;
+}
+} // namespace sp
