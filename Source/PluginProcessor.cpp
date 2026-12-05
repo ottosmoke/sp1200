@@ -15,7 +15,7 @@ static AudioProcessorValueTreeState::ParameterLayout makeLayout()
     auto Ch = [&] (const char* id, const char* name, StringArray items, int def) { p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { id, 1 }, name, items, def)); };
 
     B  ("crunch", "12-bit 26.04kHz", true);
-    Fl ("crunchamt", "Crunch", 0.f, 1.f, 0.001f, 0.4f);
+    Fl ("crunchamt", "Crunch", 0.f, 1.f, 0.25f, 0.25f);        // five notches; 0.25 = the real SP-1200
     Fl ("noise", "Noise floor", 0.f, 1.f, 0.001f, 0.45f);
     Fl ("gain", "Input gain", 0.f, 2.f, 0.01f, 1.f);
     Fl ("level", "Mix volume", 0.f, 1.5f, 0.01f, 1.f);
@@ -96,7 +96,7 @@ void SP1200Processor::pushParam (const String& id, float v)
 
 void SP1200Processor::parameterChanged (const String& id, float v)
 {
-    if (id == "sbpm") sbpmEff.store ((double) v);
+    if (id == "sbpm") { sbpmEff.store ((double) v); beatsDirtyAt.store (Time::getMillisecondCounter()); beatsDirty.store (true); }
     else { convDirtyAt.store (Time::getMillisecondCounter()); convDirty.store (true); }
 }
 
@@ -120,6 +120,7 @@ void SP1200Processor::timerCallback()
     }
     if (! hasSample.load() || jobs.load() > 0) return;
 
+    if (beatsDirty.load() && now - beatsDirtyAt.load() > 250) { beatsDirty.store (false); post ("BEATS", [this] { updateBeats(); }, false); return; }
     if (convDirty.load())
     {
         if (now - convDirtyAt.load() > 350) { convDirty.store (false); post ("CONVERTING", [this] { buildAudio (true); }, false); }
@@ -272,8 +273,10 @@ void SP1200Processor::setMain (std::vector<float> m, double sr, const File& f, b
     if (autoChop && tp.ok) { sbpmEff.store (tp.bpm); pushParam ("sbpm", (float) tp.bpm); }
     else sbpmEff.store ((double) param ("sbpm"));
 
+    downbeat.store (-1.0);
+    updateBeats();
     computePeaks();
-    if (autoChop) setChopsFrom (sp::findSamples (flux, srcDur, nChops()));
+    if (autoChop) { setChopsFrom (sp::findSamples (flux, srcDur, nChops())); chopKind.store (1); }
     buildAudio (true);
     setStatus (f.getFileName());
     if (autoChop) pushParam ("stem", 0.f);
@@ -370,7 +373,7 @@ void SP1200Processor::findSamples()
     post ("FINDING SAMPLES", [this]
     {
         if (src[0].empty()) return;
-        setChopsFrom (sp::findSamples (flux, srcDur, nChops()));
+        setChopsFrom (sp::findSamples (flux, srcDur, nChops())); chopKind.store (1);
         setStatus ("FOUND " + String (nChops()) + " SAMPLES");
     });
 }
@@ -383,11 +386,33 @@ void SP1200Processor::beatChop()
         static const double grid[] = { 0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0 };
         const int gi = jlimit (0, 6, (int) param ("griddiv"));
         double used = 0;
-        auto t = sp::beatChops (flux, sbpmEff.load(), srcDur, nChops(), grid[gi], &used);
+        auto t = sp::beatChops (flux, sbpmEff.load(), srcDur, nChops(), grid[gi], &used, downbeat.load());
+        updateBeats();
         if (t.size() < 2) { setStatus ("NO BEAT FOUND - CHECK BPM"); return; }
-        setChopsFrom (t);
+        setChopsFrom (t); chopKind.store (2);
         setStatus ("BEAT CHOP " + String ((int) t.size()) + " X " + String (used) + " BEATS");
     });
+}
+
+void SP1200Processor::updateBeats()
+{
+    if (src[0].empty()) return;
+    auto b = sp::trackBeats (flux, sbpmEff.load());
+    const ScopedLock sl (uiLock); beats = std::move (b);
+}
+
+void SP1200Processor::setSampleBpm (double v)
+{
+    v = jlimit (40.0, 240.0, v);
+    sbpmEff.store (v); setParam ("sbpm", (float) v);
+    beatsDirtyAt.store (Time::getMillisecondCounter()); beatsDirty.store (true);
+    if (chopKind.load() == 2) beatChop();
+}
+
+void SP1200Processor::setDownbeat (double t)
+{
+    downbeat.store (t);
+    if (t >= 0 && chopKind.load() == 2) beatChop();
 }
 
 void SP1200Processor::randomChops()
@@ -395,7 +420,7 @@ void SP1200Processor::randomChops()
     post ("SETTING RANDOM CHOPS", [this]
     {
         if (src[0].empty()) return;
-        setChopsFrom (sp::randomChops (srcDur, nChops(), (uint32) Random::getSystemRandom().nextInt()));
+        setChopsFrom (sp::randomChops (srcDur, nChops(), (uint32) Random::getSystemRandom().nextInt())); chopKind.store (3);
         setStatus ("RANDOM CHOPS SET");
     });
 }
@@ -415,6 +440,8 @@ void SP1200Processor::detectBpm()
         if (! tp.ok) { setStatus ("BPM NOT FOUND"); return; }
         sbpmEff.store (tp.bpm); pushParam ("sbpm", (float) tp.bpm);
         setStatus ("BPM " + String (tp.bpm, 1));
+        updateBeats();
+        if (chopKind.load() == 2) beatChop();
     });
 }
 
@@ -588,7 +615,10 @@ void SP1200Processor::renderVoices (const Audio& a, AudioBuffer<float>& b, int f
         {
             if (v.pos >= v.end) { v.on = false; break; }
             const size_t ip = (size_t) v.pos; const float fr = (float) (v.pos - (double) ip);
-            const float smp = pr[ip] * (1.f - fr) + pr[jmin (ip + 1, pr.size() - 1)] * fr;
+            const size_t last = pr.size() - 1;
+            const float y0 = pr[ip > 0 ? ip - 1 : 0], y1 = pr[ip], y2 = pr[jmin (ip + 1, last)], y3 = pr[jmin (ip + 2, last)];
+            const float c1 = 0.5f * (y2 - y0), c2 = y0 - 2.5f * y1 + 2.f * y2 - 0.5f * y3, c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+            const float smp = ((c3 * fr + c2) * fr + c1) * fr + y1;                                  // 4-point Hermite
             v.lp1 += lpA * (smp - v.lp1); v.lp2 += lpA * (v.lp1 - v.lp2);
             rng = rng * 1664525u + 1013904223u;
             const float nz = ((float) (rng >> 8) / 8388608.f - 1.f) * v.noiseAmp;

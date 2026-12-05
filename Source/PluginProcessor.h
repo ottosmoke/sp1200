@@ -42,6 +42,10 @@ public:
     void loadFiles (const juce::Array<juce::File>& files);
     void findSamples();
     void beatChop();
+    void setSampleBpm (double v);                                   // message thread: sets the sample BPM and redoes a beat chop if that was the last chop tool
+    std::vector<double> getBeats() const { const juce::ScopedLock sl (uiLock); return beats; }
+    double getDownbeat() const { return downbeat.load(); }
+    void setDownbeat (double t);                                    // seconds, or < 0 to go back to automatic
     void randomChops();
     void clearChops();
     void clearPad (int pad) { setChop (pad, -1.0); }
@@ -74,6 +78,7 @@ public:
     double voicePosAt (int v) const { return voicePos[(size_t) v].load(); }
     std::atomic<int> selPad { 0 };
     std::atomic<int> lastNote { -1 };
+    std::atomic<int> chopKind { 0 };                                // 1 find samples, 2 beat chop, 3 random
     static void logLine (const juce::String& t);
     std::atomic<double> hostBpmA { 120.0 };
 
@@ -139,6 +144,10 @@ private:
 
     // ---- audio snapshot (swapped under a spin lock held only for a pointer copy)
     juce::SpinLock audioLock;
+    std::vector<double> beats;                                      // tracked beat times (uiLock)
+    std::atomic<double> downbeat { -1.0 };
+    std::atomic<bool> beatsDirty { false }; std::atomic<juce::uint32> beatsDirtyAt { 0 };
+    void updateBeats();
     std::shared_ptr<const Audio> audio;
     juce::CriticalSection retireLock;
     std::vector<Retired> retired;

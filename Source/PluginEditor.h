@@ -84,6 +84,7 @@ public:
         g.fillRoundedRectangle (face, 3.f);
         if (style == Black) { g.setColour (juce::Colour (0xff3b3c41)); g.drawRoundedRectangle (face.reduced (4.f), 2.f, 1.3f); }
         if (over && ! down) { g.setColour (juce::Colours::white.withAlpha (0.12f)); g.fillRoundedRectangle (face, 3.f); }
+        if (getButtonText().isNotEmpty()) { g.setColour (style == Cream ? juce::Colour (0xff1c1c1c) : juce::Colours::white); g.setFont (F (14.f, true, 1.f)); g.drawText (getButtonText(), face, juce::Justification::centred); }
     }
 private:
     Style style;
@@ -197,6 +198,22 @@ public:
                 for (int x = 0; x < (int) pr.size(); ++x)
                     g.fillRect ((float) x, H * 0.5f - pr[(size_t) x].second * H * 0.5f, 1.f, juce::jmax (1.f, (pr[(size_t) x].second - pr[(size_t) x].first) * H * 0.5f));
             }
+            // beat grid from the beat tracker (faint); bars from a downbeat you set with Shift+click (orange)
+            {
+                const auto bt = proc.getBeats();
+                if (bt.size() > 1 && W * (float) ((bt[1] - bt[0]) / vLen) >= 5.f)
+                {
+                    const double db = proc.getDownbeat(); long jd = -1;
+                    if (db >= 0) { double bd = 1e30; for (size_t j = 0; j < bt.size(); ++j) if (std::abs (bt[j] - db) < bd) { bd = std::abs (bt[j] - db); jd = (long) j; } }
+                    for (size_t j = 0; j < bt.size(); ++j)
+                    {
+                        const float x = X (bt[j]); if (x < 0.f || x > W) continue;
+                        const bool bar = jd >= 0 && (((long) j - jd) % 4 + 4) % 4 == 0;
+                        g.setColour (bar ? juce::Colour (0xffff9a2e).withAlpha (0.75f) : juce::Colours::white.withAlpha (0.13f));
+                        g.fillRect (x - 0.5f, bar ? 0.f : H * 0.78f, bar ? 1.5f : 1.f, bar ? H : H * 0.22f);
+                    }
+                }
+            }
             // chop markers
             std::array<bool, SP1200Processor::kPads> act {};
             for (int v = 0; v < SP1200Processor::kVoices; ++v) { const int pad = proc.voicePadAt (v); if (pad >= 0) act[(size_t) pad] = true; }
@@ -295,6 +312,12 @@ public:
             if (mode == 2) { vStart = (double) e.position.x / (double) getWidth() * dur - vSpan * 0.5; clampView (dur); repaint(); panStart = vStart; }
             return;
         }
+        if (e.mods.isShiftDown())
+        {
+            const auto bt = proc.getBeats(); double t0 = tAt (e.position.x);
+            if (! bt.empty()) { double bd = 1e30; for (double b : bt) if (std::abs (b - tAt (e.position.x)) < bd) { bd = std::abs (b - tAt (e.position.x)); t0 = b; } }
+            proc.setDownbeat (t0); repaint(); return;
+        }
         const double t = tAt (e.position.x), tol = 7.0 / (double) getWidth() * vSpan;
         int best = -1; double bd = tol;
         for (int i = 0; i < SP1200Processor::kPads; ++i)
@@ -350,6 +373,34 @@ struct Panel : public juce::Component
         g.setColour (juce::Colour (0xff6e7177));
         for (int k = 0; k < 9; ++k) g.fillRect (150.f, 650.f + (float) k * 13.f, 920.f, 1.f);
         g.setColour (kBlue); g.fillRect (1130, 712, 310, 3);
+
+        // Crunch knob scale: five notches, the SP-1200 notch is the default
+        {
+            const float cx = 1034.f, cy = 292.f, a0 = juce::MathConstants<float>::pi * 1.2f, sweep = juce::MathConstants<float>::pi * 1.6f;
+            const char* nm[5] = { "CLEAN", "SP-1200", "HOT", "DIRTY", "CRUSH" };
+            for (int i = 0; i < 5; ++i)
+            {
+                const float a = a0 + sweep * (float) i / 4.f, sx = std::sin (a), sy = -std::cos (a);
+                const bool def = i == 1;
+                g.setColour (def ? kLcd : kText); g.drawLine (cx + sx * 36.f, cy + sy * 36.f, cx + sx * (def ? 46.f : 43.f), cy + sy * (def ? 46.f : 43.f), def ? 3.f : 2.f);
+                g.setFont (F (def ? 11.5f : 10.5f, def, 1.f));
+                const float ex = cx + sx * 46.f, ey = cy + sy * 46.f;
+                juce::Rectangle<float> box (50.f, 14.f);
+                if (i == 0) box.setPosition (cx - 62.f, cy + 34.f);
+                else if (i == 4) box.setPosition (cx + 12.f, cy + 34.f);
+                else if (i == 1) box.setPosition (ex - 54.f, ey - 8.f);
+                else if (i == 3) box.setPosition (ex + 4.f, ey - 8.f);
+                else box.setPosition (ex - 25.f, ey - 16.f);
+                g.drawText (nm[i], box, (i == 0 || i == 1) ? juce::Justification::centredRight : (i == 3 || i == 4) ? juce::Justification::centredLeft : juce::Justification::centred);
+            }
+            for (int i = 0; i < 4; ++i)       // small ticks between the notches
+            {
+                const float a = a0 + sweep * ((float) i + 0.5f) / 4.f;
+                g.setColour (kText.withAlpha (0.4f)); g.drawLine (cx + std::sin (a) * 36.f, cy - std::cos (a) * 36.f, cx + std::sin (a) * 40.f, cy - std::cos (a) * 40.f, 1.f);
+            }
+            g.setColour (kText); g.setFont (F (12.f, false, 1.f));
+            g.drawText ("Crunch", juce::Rectangle<float> (cx - 24.f, cy + 48.f, 48.f, 14.f), juce::Justification::centred);
+        }
     }
 };
 } // namespace sped
@@ -425,21 +476,27 @@ public:
         // ---------------------------------------------------------------- Sync
         label ("BPM (no host)", 650, 170, 90, 21, 13.f);  bar (hostS, 742, 170, 108);
         label ("Sample BPM", 650, 198, 90, 21, 13.f);     bar (sbpmS, 742, 198, 108);
-        label ("Key", 650, 228, 40, 21, 13.f);
-        keyDisp = label ("--", 690, 227, 80, 22, 15.f, juce::Justification::centred, true);
+        {
+            const juce::String t[3] = { U ("\xc3\xb7 2"), U ("\xc3\x97 2"), "DETECT" };
+            const int xs[3] = { 650, 716, 782 }, ws[3] = { 60, 60, 68 };
+            for (int i = 0; i < 3; ++i) { auto* k = key (KeyBtn::Cream, xs[i], 224, ws[i], 26); k->setButtonText (t[i]);
+                                          k->onClick = [this, i] { if (i == 0) scaleBpm (0.5f); else if (i == 1) scaleBpm (2.f); else proc.detectBpm(); }; }
+        }
+        label ("Key", 650, 262, 40, 21, 13.f);
+        keyDisp = label ("--", 690, 261, 80, 22, 15.f, juce::Justification::centred, true);
         keyDisp->setColour (juce::Label::backgroundColourId, kLcd); keyDisp->setColour (juce::Label::textColourId, juce::Colour (0xff1c2200));
-        keyDn = key (KeyBtn::Cream, 776, 228, 26, 19);  keyUp = key (KeyBtn::Cream, 806, 228, 26, 19);
-        label ("-", 776, 248, 26, 14, 11.f, juce::Justification::centred); label ("+", 806, 248, 26, 14, 11.f, juce::Justification::centred);
+        keyDn = key (KeyBtn::Cream, 776, 262, 26, 19);  keyUp = key (KeyBtn::Cream, 806, 262, 26, 19);
+        label ("-", 776, 282, 26, 14, 11.f, juce::Justification::centred); label ("+", 806, 282, 26, 14, 11.f, juce::Justification::centred);
         keyDn->onClick = [this] { stepKey (-1); }; keyUp->onClick = [this] { stepKey (1); };
-        label ("Key reset", 650, 268, 100, 21, 12.f); keyRs = key (KeyBtn::Cream, 742, 270, 26, 17); keyRs->onClick = [this] { setKeyShift (0); };
-        speedLabel = label ("Speed 100%", 650, 296, 200, 21, 12.f);
+        label ("Key reset", 650, 300, 100, 21, 12.f); keyRs = key (KeyBtn::Cream, 742, 302, 26, 17); keyRs->onClick = [this] { setKeyShift (0); };
+        speedLabel = label ("Speed 100%", 650, 324, 200, 21, 12.f);
 
         // ---------------------------------------------------------------- Sample (red key = find samples)
         findKey = key (KeyBtn::Red, 888, 176, 32, 32);
         findKey->onClick = [this] { proc.findSamples(); };
         label ("1  Find samples", 930, 175, 160, 18, 12.f); label ("2  Beat chop", 930, 193, 160, 18, 12.f); label ("3  Random", 930, 211, 160, 18, 12.f);
-        knob (gainS, 945, 285);  knob (crunchS, 1030, 285);
-        label ("Gain", 915, 321, 60, 18, 12.f, juce::Justification::centred); label ("Crunch", 1000, 321, 60, 18, 12.f, juce::Justification::centred);
+        knob (gainS, 905, 292);  knob (crunchS, 1034, 292);  crunchS.setBounds (1034 - 31, 292 - 31, 62, 62);
+        label ("Gain", 875, 330, 60, 18, 12.f, juce::Justification::centred);
 
         // ---------------------------------------------------------------- Programming
         static const char* topL[9] = { "Beat", "Random", "Clear", "Beat grid", "Chops", "Detect", "Sample BPM", "Sample BPM", "Reset" };
@@ -532,6 +589,7 @@ public:
         sbpmA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "sbpm", sbpmS);
         gainA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "gain", gainS);
         crunchA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "crunchamt", crunchS);
+        crunchS.setDoubleClickReturnValue (true, 0.25);
         levelA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "level", levelS);
         noiseA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "noise", noiseS);
 
@@ -570,11 +628,7 @@ private:
     void cycleChoice (const char* id, int count) { setChoice (id, (getChoice (id) + 1) % count); }
     void setKeyShift (int v) { setChoice ("keyshift", juce::jlimit (-12, 12, v)); }
     void stepKey (int d) { setKeyShift (getChoice ("keyshift") + d); }
-    void scaleBpm (float k)
-    {
-        if (auto* p = proc.apvts.getParameter ("sbpm"))
-            p->setValueNotifyingHost (p->convertTo0to1 (juce::jlimit (40.f, 240.f, p->convertFrom0to1 (p->getValue()) * k)));
-    }
+    void scaleBpm (float k) { proc.setSampleBpm (proc.sampleBpm() * (double) k); }
     void resetPads()
     {
         for (int i = 0; i < SP1200Processor::kPads; ++i) { proc.setPadValue (0, i, 0.f); proc.setPadValue (1, i, 1.f); proc.setPadValue (2, i, 0.8f); }
