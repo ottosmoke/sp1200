@@ -489,7 +489,11 @@ public:
         label ("-", 776, 282, 26, 14, 11.f, juce::Justification::centred); label ("+", 806, 282, 26, 14, 11.f, juce::Justification::centred);
         keyDn->onClick = [this] { stepKey (-1); }; keyUp->onClick = [this] { stepKey (1); };
         label ("Key reset", 650, 300, 100, 21, 12.f); keyRs = key (KeyBtn::Cream, 742, 302, 26, 17); keyRs->onClick = [this] { setKeyShift (0); };
-        speedLabel = label ("Speed 100%", 650, 324, 200, 21, 12.f);
+        octRow = row (650, 322, "Auto octave match", 150);
+        octRow.key->setClickingTogglesState (true);
+        smoothRow = row (830, 322, "Smooth playback", 150);
+        smoothRow.key->setClickingTogglesState (true);
+        speedLabel = label ("Speed 100%", 650, 342, 200, 18, 12.f);
 
         // ---------------------------------------------------------------- Sample (red key = find samples)
         findKey = key (KeyBtn::Red, 888, 176, 32, 32);
@@ -590,6 +594,8 @@ public:
         // ---------------------------------------------------------------- parameter attachments
         monoA = std::make_unique<APVTS::ButtonAttachment> (proc.apvts, "mono", *monoRow.key);
         bitA  = std::make_unique<APVTS::ButtonAttachment> (proc.apvts, "crunch", *bitRow.key);
+        octA  = std::make_unique<APVTS::ButtonAttachment> (proc.apvts, "autooct", *octRow.key);
+        smoothA = std::make_unique<APVTS::ButtonAttachment> (proc.apvts, "smooth", *smoothRow.key);
         keepA = std::make_unique<APVTS::ButtonAttachment> (proc.apvts, "keepstretch", *keepRow.key);
         memA  = std::make_unique<APVTS::ButtonAttachment> (proc.apvts, "nomem", *memRow.key);
         baseA = std::make_unique<APVTS::SliderAttachment> (proc.apvts, "basenote", baseS);
@@ -708,7 +714,8 @@ private:
         setText (progLabel[4], juce::String (proc.nChops()));
         setText (hostLabel, proc.hostHasBpm.load() ? "BPM (FL tempo)" : "BPM (manual)"); hostS.setEnabled (! proc.hostHasBpm.load());
         setText (keyDisp, proc.keyName());
-        setText (speedLabel, juce::String::formatted ("Speed %.1f %%", hb / juce::jmax (1.0, proc.sampleBpm()) * 100.0));
+        setText (speedLabel, juce::String::formatted ("Sample %.1f BPM  >  stretch %.1f %%", proc.stretchBpm(), hb / juce::jmax (1.0, proc.stretchBpm()) * 100.0));
+        octRow.led->set (octRow.key->getToggleState());   smoothRow.led->set (smoothRow.key->getToggleState());
     }
     static void setText (juce::Label* l, const juce::String& t) { if (l->getText() != t) l->setText (t, juce::dontSendNotification); }
 
@@ -722,7 +729,7 @@ private:
     std::deque<std::unique_ptr<sped::KeyBtn>> keys;
     std::deque<std::unique_ptr<sped::Led>> leds;
 
-    Row monoRow, playRow, bitRow, keepRow, memRow, loadRow, sepRow, stemRow[5];
+    Row octRow, smoothRow, monoRow, playRow, bitRow, keepRow, memRow, loadRow, sepRow, stemRow[5];
     juce::Slider baseS, hostS, sbpmS, gainS, crunchS, levelS, noiseS, attackS, releaseS;
     juce::Label *hostLabel = nullptr, *keyDisp = nullptr, *speedLabel = nullptr, *progLabel[9] {};
     sped::KeyBtn *keyDn = nullptr, *keyUp = nullptr, *keyRs = nullptr, *findKey = nullptr, *progKey[9] {}, *modeKey = nullptr, *bankKey = nullptr,
@@ -736,7 +743,7 @@ private:
     bool audHeld = false;
     std::unique_ptr<juce::FileChooser> chooser;
 
-    std::unique_ptr<APVTS::ButtonAttachment> monoA, bitA, keepA, memA;
+    std::unique_ptr<APVTS::ButtonAttachment> monoA, bitA, keepA, memA, octA, smoothA;
     std::unique_ptr<APVTS::SliderAttachment> baseA, hostA, sbpmA, gainA, crunchA, levelA, noiseA, attackA, releaseA;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SP1200Editor)

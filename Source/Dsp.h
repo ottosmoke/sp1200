@@ -180,6 +180,7 @@ inline Tempo analyseTempo (const Flux& f, double lo = 75.0, double hi = 150.0)
         if (sc > bestSc) { bestSc = sc; bestB = b; bestPh = ph; }
     }
     t.bpm = bestB; t.phaseSec = f.time (bestPh); t.ok = true;
+
     return t;
 }
 

@@ -31,12 +31,30 @@ Run page -> bottom "Artifacts" -> `SP1200-Chopper-VST3` (zip). Unzip, copy the `
 - **Zoom the waveform:** mouse wheel zooms at the cursor, Shift+wheel (or right-drag / Alt-drag) pans, the bar under the waveform is a draggable overview, and the -, +, FIT buttons at its top right also zoom. Chops can be set and dragged while zoomed.
 
 ## 5. Stem separation (bass / vocals / drums / keys)
-The plugin does not contain an AI model. Two options:
-1. **FL Studio's own stem separator**: export stems, then drop the drums/bass/vocals/other files on the plugin (same length as the main sample). Pick them with the Drums/Bass/Vocals/Keys keys.
-2. **Separate stems** key: needs Python and Demucs installed once: `pip install demucs` (also needs ffmpeg). Then the key runs it for you (slow on CPU, minutes per song).
+The plugin has no AI model inside. It has two ways to get stems:
+1. **FL Studio's own stem separator (easiest, nothing to install):** split the song in FL, export the stems, then drop the drums / bass / vocals / other files onto the plugin (same length as the main sample). Pick them with the Drums / Bass / Vocals / Keys keys.
+2. **Separate stems key (needs Python once):**
+   - Install Python from python.org/downloads. In the installer tick **"Add python.exe to PATH"**.
+   - If Windows says "Python was not found": Settings > Apps > Advanced app settings > App execution aliases, turn OFF the two `python` entries, then reopen FL.
+   - Open Command Prompt and run `pip install demucs` (about 2 GB, takes a few minutes).
+   - Press **Separate stems**. The first run downloads the AI model; separating a song takes a few minutes on CPU.
+   The plugin looks for Python in the usual install folders by itself and tells you exactly what is missing.
 
 ## If something is wrong
 The plugin writes a log to `%TEMP%\SP1200_log.txt` (paste `%TEMP%` into Explorer). Send me its last lines. The LCD also shows the last MIDI note received (e.g. `N36`).
 
 ## Known limits
 Not tested inside FL Studio itself yet - tell me what breaks.
+
+
+## Tempo matching (v8)
+
+- **Auto octave match** (on by default, under the sync keys): the sample is stretched to the FL tempo using whichever of half / same / double of its detected BPM needs the least stretching. A 93 BPM loop in a 140 BPM project is played as 186 BPM (stretch 75%) instead of being slowed or sped by a huge factor.
+- The label under it shows "Sample xx BPM > stretch yy %". Keep it between about 75% and 130% for clean quality.
+- The beat grid and chops still use the BPM shown in the BPM box (the one you edit with the half/double keys). Auto octave only changes the stretch.
+- The host tempo is read from FL automatically. If it says "BPM (manual)" the host gave no tempo, so set the BPM yourself.
+
+## Level and Smooth playback (v9)
+
+- Samples now load about 5 dB quieter (peak -6 dBFS before the Gain knob) and the master has a soft knee, so stacked voices cannot hard-clip.
+- **Smooth playback** (on by default) interpolates between samples, which removes the harsh aliasing. Turn it off for the raw drop-sample SP-1200 grit. For the dirtiest sound use the Crunch notches (HOT, DIRTY, CRUSH).

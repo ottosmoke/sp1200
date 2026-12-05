@@ -25,6 +25,8 @@ static AudioProcessorValueTreeState::ParameterLayout makeLayout()
     B  ("mono", "Mono", false);
     B  ("nomem", "Bypass memory limit", false);
     B  ("keepstretch", "Keep pitch when stretching", true);
+    B  ("autooct", "Auto octave match", true);
+    B  ("smooth", "Smooth playback", true);
     Fl ("hostbpm", "Manual BPM (no host tempo)", 40.f, 240.f, 0.1f, 120.f);
     Fl ("sbpm", "Sample BPM", 40.f, 240.f, 0.01f, 120.f);
     In ("keyshift", "Key shift (st)", -12, 12, 0);
@@ -105,10 +107,19 @@ void SP1200Processor::parameterChanged (const String& id, float v)
 // =====================================================================================================
 //  message-thread timer: debounced re-render when the converter settings or the tempo/key change
 // =====================================================================================================
+double SP1200Processor::stretchBpm() const
+{
+    const double b = jmax (1.0, sbpmEff.load()), h = hostBpmA.load();
+    if (param ("autooct") < 0.5f || h < 20.0) return b;
+    double best = b, bd = 1e30;                                        // half, same or double speed: whichever needs the least stretching
+    for (double r : { 0.5, 1.0, 2.0 }) { const double c = b * r, d = std::abs (std::log (h / c)); if (d < bd - 1e-9) { bd = d; best = c; } }
+    return best;
+}
+
 double SP1200Processor::stretchTarget() const
 {
     if (param ("keepstretch") < 0.5f) return 1.0;
-    const double T = hostBpmA.load() / jmax (1.0, sbpmEff.load());
+    const double T = hostBpmA.load() / jmax (1.0, stretchBpm());
     const double S = jlimit (0.25, 4.0, T / std::pow (2.0, (double) param ("keyshift") / 12.0));
     return std::abs (S - 1.0) > 0.002 ? S : 1.0;
 }
@@ -310,9 +321,9 @@ void SP1200Processor::buildAudio (bool redoConv)
     if (src[0].empty()) return;
     const bool crunch = param ("crunch") > 0.5f;
     const float cr = param ("crunchamt");
-    // auto input level: the loudest peak of the full mix lands at -1 dBFS before the Gain knob, like setting the input gain on the real machine
+    // auto input level: the loudest peak of the full mix lands at -6 dBFS before the Gain knob, like setting the input gain on the real machine
     float peak = 1.0e-6f; for (float v : src[0]) peak = jmax (peak, std::abs (v));
-    const float g = param ("gain") * 0.89f / peak;
+    const float g = param ("gain") * 0.5f / peak;
     if (redoConv || convCache == nullptr)
     {
         setBusyText ("12-BIT CONVERSION");
@@ -457,37 +468,75 @@ void SP1200Processor::separateStems() { post ("SEPARATING STEMS - A FEW MINUTES"
 void SP1200Processor::separateStemsJob()
 {
     File in; { const ScopedLock sl (uiLock); in = filePath; }
-    if (! in.existsAsFile()) { setStatus ("LOAD A SAMPLE FIRST"); return; }
+    if (! in.existsAsFile() || src[0].empty()) { setStatus ("LOAD A SAMPLE FIRST"); return; }
 
     const auto outDir = File::getSpecialLocation (File::tempDirectory).getChildFile ("SP1200Stems").getChildFile (String::toHexString (in.getFullPathName().hashCode64()));
     outDir.createDirectory();
-    const StringArray tail { "-n", "htdemucs", "--out", outDir.getFullPathName(), in.getFullPathName() };
-    std::vector<StringArray> tries;
-    for (auto head : { StringArray { "demucs" }, StringArray { "python", "-m", "demucs" }, StringArray { "py", "-m", "demucs" }, StringArray { "python3", "-m", "demucs" } })
-    { head.addArray (tail); tries.push_back (head); }
 
-    bool ok = false, started = false; String log;
+    // hand Demucs a plain WAV so it never needs ffmpeg (works for mp3, flac, ... too)
+    const auto wav = outDir.getChildFile ("input.wav");
+    {
+        wav.deleteFile();
+        WavAudioFormat wf;
+        if (auto* fos = new FileOutputStream (wav))
+        {
+            if (fos->failedToOpen()) { delete fos; }
+            else if (std::unique_ptr<AudioFormatWriter> w { wf.createWriterFor (fos, srcSR, 2, 24, {}, 0) })
+            {
+                AudioBuffer<float> ab (2, (int) src[0].size());
+                ab.copyFrom (0, 0, src[0].data(), (int) src[0].size()); ab.copyFrom (1, 0, src[0].data(), (int) src[0].size());
+                w->writeFromAudioSampleBuffer (ab, 0, ab.getNumSamples());
+            }
+        }
+    }
+    if (! wav.existsAsFile()) { setStatus ("CANNOT WRITE TEMP FILE"); return; }
+
+    const StringArray tail { "-n", "htdemucs", "--out", outDir.getFullPathName(), wav.getFullPathName() };
+
+    // every real Python we can find (the Microsoft Store 'python' stub is not one of them)
+    StringArray pythons;
+    auto addPy = [&] (const File& f) { if (f.existsAsFile() && ! pythons.contains (f.getFullPathName())) pythons.add (f.getFullPathName()); };
+    auto scan = [&] (const File& dir)
+    {
+        if (! dir.isDirectory()) return;
+        auto kids = dir.findChildFiles (File::findDirectories, false, "Python3*");
+        kids.sort();
+        for (int i = kids.size(); --i >= 0;) addPy (kids[i].getChildFile ("python.exe"));
+    };
+    scan (File (SystemStats::getEnvironmentVariable ("LOCALAPPDATA", "")).getChildFile ("Programs").getChildFile ("Python"));
+    scan (File ("C:\\Program Files")); scan (File ("C:\\Program Files (x86)")); scan (File ("C:\\"));
+    scan (File (SystemStats::getEnvironmentVariable ("APPDATA", "")).getParentDirectory().getChildFile ("Local").getChildFile ("Programs").getChildFile ("Python"));
+
+    std::vector<StringArray> tries;
+    auto addTry = [&] (StringArray head) { head.addArray (tail); tries.push_back (head); };
+    addTry ({ "demucs" });
+    for (auto& p : pythons) addTry ({ p, "-m", "demucs" });
+    addTry ({ "py", "-3", "-m", "demucs" });
+    addTry ({ "python", "-m", "demucs" });
+    addTry ({ "python3", "-m", "demucs" });
+
+    bool ok = false, sawDemucsMissing = false; String log, pyUsed;
     for (auto& cmd : tries)
     {
         ChildProcess cp;
         activeChild.store (&cp);
         if (! cp.start (cmd, ChildProcess::wantStdErr | ChildProcess::wantStdOut)) { activeChild.store (nullptr); continue; }
-        started = true;
         log = cp.readAllProcessOutput();
         cp.waitForProcessToFinish (-1);
         const auto code = cp.getExitCode();
         activeChild.store (nullptr);
+        logLine ("separate: " + cmd.joinIntoString (" ").substring (0, 120) + " -> exit " + String ((int) code) + " " + log.getLastCharacters (160).replaceCharacters ("\r\n", "  "));
         if (code == 0) { ok = true; break; }
-        const bool missing = log.containsIgnoreCase ("No module named") || log.containsIgnoreCase ("not recognized")
-                          || log.containsIgnoreCase ("Python was not found") || code == 9009 || code == 127;
-        if (! missing) break;
+        if (log.containsIgnoreCase ("No module named")) { sawDemucsMissing = true; pyUsed = cmd[0] == "py" ? "py -3" : cmd[0]; continue; }
+        const bool missing = log.containsIgnoreCase ("not recognized") || log.containsIgnoreCase ("was not found") || code == 9009 || code == 127 || log.trim().isEmpty();
+        if (! missing) break;                                                           // Demucs itself ran but failed
     }
 
     int got = 0;
     if (ok)
     {
         static const char* names[] = { "", "drums", "bass", "vocals", "other" };
-        const auto stemDir = outDir.getChildFile ("htdemucs").getChildFile (in.getFileNameWithoutExtension());
+        const auto stemDir = outDir.getChildFile ("htdemucs").getChildFile (wav.getFileNameWithoutExtension());
         for (int k = 1; k <= 4; ++k)
         {
             File f = stemDir.getChildFile (String (names[k]) + ".wav");
@@ -504,13 +553,20 @@ void SP1200Processor::separateStemsJob()
     }
 
     String msg;
-    if (! started)
-        msg = "Stem separation uses the free Demucs program, which isn't installed on this computer.\n\n"
-              "Install it once:\n1. Install Python from python.org (tick \"Add Python to PATH\").\n"
-              "2. Open Command Prompt and run:   pip install demucs\n3. Press SEPARATE STEMS again.\n\n"
-              "Alternative: split the song with FL Studio's own stem separation, then drop the stem files onto this plugin.";
-    else
+    if (sawDemucsMissing)
+        msg = "Python is installed (" + pyUsed + ") but the Demucs add-on is not.\n\n"
+              "Open Command Prompt and run this once (it downloads about 2 GB):\n\n    \"" + pyUsed + "\" -m pip install demucs\n\n"
+              "Then press SEPARATE STEMS again. The first run also downloads the AI model, so give it a few minutes.";
+    else if (! ok && log.isNotEmpty() && ! log.containsIgnoreCase ("was not found") && ! log.containsIgnoreCase ("not recognized"))
         msg = "Demucs started but did not finish correctly.\n\nLast output:\n" + log.getLastCharacters (500);
+    else
+        msg = "Stem separation needs Python and the free Demucs program, and Windows could not find Python.\n\n"
+              "1. Install Python from python.org/downloads and tick \"Add python.exe to PATH\" in the installer.\n"
+              "2. Open Command Prompt and run:   pip install demucs\n"
+              "3. Press SEPARATE STEMS again.\n\n"
+              "If Windows opens the Microsoft Store or says \"Python was not found\": Settings > Apps > Advanced app settings > App execution aliases, "
+              "turn OFF the two 'python' entries.\n\n"
+              "No Python? Split the song with FL Studio's own stem separation and drop the stem files onto this plugin instead (drums / bass / vocals / other).";
     setStatus ("STEM SEPARATION FAILED");
     MessageManager::callAsync ([msg] { AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Stem separation", msg); });
 }
@@ -561,7 +617,7 @@ void SP1200Processor::trigger (const Audio& a, int pad, float vel)
 
     const double keyS = param ("keyshift"), pt = padTune[(size_t) pad].load();
     const double Pg = std::pow (2.0, (keyS + pt) / 12.0);
-    const double T = hostBpm / jmax (1.0, sbpmEff.load());
+    const double T = hostBpm / jmax (1.0, stretchBpm());
     const bool keep = param ("keepstretch") > 0.5f;
     const double Skey = jlimit (0.25, 4.0, T / std::pow (2.0, keyS / 12.0));
     bool useStr = false; double rate = T * Pg;                      // tape-style when 'keep pitch' is off
@@ -612,6 +668,7 @@ void SP1200Processor::renderVoices (const Audio& a, AudioBuffer<float>& b, int f
 {
     float* L = b.getWritePointer (0);
     float* R = b.getNumChannels() > 1 ? b.getWritePointer (1) : L;
+    const bool smooth = param ("smooth") > 0.5f;
     for (auto& v : voices)
     {
         if (! v.on) continue;
@@ -621,7 +678,9 @@ void SP1200Processor::renderVoices (const Audio& a, AudioBuffer<float>& b, int f
         for (int i = from; i < to; ++i)
         {
             if (v.pos >= v.end) { v.on = false; break; }
-            const float smp = pr[jmin ((size_t) v.pos, last)];                                       // drop-sample playback, no reconstruction filter (like the real machine)
+            const size_t ip = jmin ((size_t) v.pos, last);
+            float smp = pr[ip];                                                                       // drop-sample playback = no reconstruction filter (like the real machine)
+            if (smooth) { const float fr = (float) (v.pos - (double) ip); smp += (pr[jmin (ip + 1, last)] - smp) * fr; }   // "Smooth": linear interpolation, tames the aliasing
             rng = rng * 1664525u + 1013904223u;
             const float nz = ((float) (rng >> 8) / 8388608.f - 1.f) * v.noiseAmp;
             float o = (smp * v.gain + nz * v.gain) * v.env * (float) std::min (1.0, (v.end - v.pos) / 104.0);
@@ -681,6 +740,17 @@ void SP1200Processor::processBlock (AudioBuffer<float>& buf, MidiBuffer& midi)
         else if (msg.isNoteOff()) releasePad (pad);
     }
     if (a != nullptr) renderVoices (*a, buf, pos, total);
+
+    // master safety: transparent below 0.7, then a soft knee so several voices stacking never hard-clip
+    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+    {
+        float* d = buf.getWritePointer (ch);
+        for (int i = 0; i < total; ++i)
+        {
+            const float x = d[i], ax = std::abs (x);
+            if (ax > 0.7f) d[i] = std::copysign (0.7f + 0.3f * std::tanh ((ax - 0.7f) / 0.3f), x);
+        }
+    }
 
     // live info for the display
     for (int i = 0; i < kVoices; ++i)

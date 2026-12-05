@@ -66,7 +66,8 @@ public:
     std::vector<std::pair<float, float>> getPeaks() const { const juce::ScopedLock sl (uiLock); return peaks; }
     juce::String keyName() const;
     bool hasStem (int k) const { return stemHave[(size_t) k].load(); }
-    double sampleBpm() const { return sbpmEff.load(); }
+    double sampleBpm() const { return sbpmEff.load(); }            // the tempo the beat grid uses
+    double stretchBpm() const;                                      // the tempo used to stretch to the host: same, but with the octave chosen to keep the stretch small
     int nChops() const;
 
     // per-pad faders: mode 0 = tune (-12..12 st), 1 = decay (0..1), 2 = level (0..1)
