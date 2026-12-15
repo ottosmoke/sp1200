@@ -645,7 +645,13 @@ void SP1200Processor::trigger (const Audio& a, int pad, float vel)
     nv.on = true; nv.pad = pad; nv.stem = st; nv.useStr = useStr; nv.srcScale = useStr ? a.S : 1.0;
     nv.pos = s * kSR * scale; nv.end = jmin (e * kSR * scale, (double) buf.size() - 2.0);
     if (nv.pos >= nv.end) return;
-    nv.step = rate * kSR / outSR;
+    nv.step = rate * kSR / outSR; nv.tph = 1.0;
+    {   // the real machine adds a 7-bit pitch number into an accumulator each channel cycle: the address advances by AO + carry,
+        // so the achievable read speeds are multiples of 1/128 (service manual, pitch-shifting theory). Only the authentic path uses this.
+        const double rc = std::min (rate, 255.0 / 128.0);
+        const int ao = rc >= 1.0 ? 1 : 0;
+        nv.rateT = ao + std::round ((rc - ao) * 128.0) / 128.0;
+    }
     nv.gain = vel * padLevel[(size_t) pad].load() * 1.25f * param ("level") * 0.8f;
     nv.noiseAmp = (float) std::pow (10.0, (-90.0 + 40.0 * (double) param ("noise")) / 20.0) * 0.5f;
     { const double ax = (double) param ("attack"); const double ms = 400.0 * ax * ax; if (ms > 0.3) { nv.atk = 0.f; nv.atkStep = (float) (1.0 / (ms * 0.001 * outSR)); } }
@@ -684,16 +690,27 @@ void SP1200Processor::renderVoices (const Audio& a, AudioBuffer<float>& b, int f
         for (int i = from; i < to; ++i)
         {
             if (v.pos >= v.end) { v.on = false; break; }
-            const size_t ip = jmin ((size_t) v.pos, last);
-            float smp = pr[ip];                                                                       // drop-sample playback = no reconstruction filter (like the real machine)
-            if (smooth) { const float fr = (float) (v.pos - (double) ip); smp += (pr[jmin (ip + 1, last)] - smp) * fr; }   // "Smooth": linear interpolation, tames the aliasing
+            float smp;
+            if (smooth)
+            {
+                const size_t ip = jmin ((size_t) v.pos, last);
+                const float fr = (float) (v.pos - (double) ip);
+                smp = pr[ip] + (pr[jmin (ip + 1, last)] - pr[ip]) * fr;                                // "Smooth": linear interpolation between samples, tames the aliasing
+            }
+            else
+            {   // the real machine: the DAC runs on a fixed 26.04 kHz clock; each tick it reads the address (truncated), holds it for one tick, then the
+                // address advances by the pitch ratio. Pitching up therefore DROPS samples, pitching down REPEATS them (drop-sample), and nothing smooths the steps.
+                v.tph += kSR / outSR;
+                while (v.tph >= 1.0) { v.tph -= 1.0; v.held = pr[jmin ((size_t) v.pos, last)]; v.pos += v.rateT; }
+                smp = v.held;
+            }
             rng = rng * 1664525u + 1013904223u;
             const float nz = ((float) (rng >> 8) / 8388608.f - 1.f) * v.noiseAmp;
             float o = (smp * v.gain + nz * v.gain) * v.env * (float) std::min (1.0, (v.end - v.pos) / 104.0);
             if (v.atk < 1.f) { v.atk = jmin (1.f, v.atk + v.atkStep); o *= v.atk; }
             v.env *= v.dcoef;
             if (v.rel) { v.relGain -= v.relStep; if (v.relGain <= 0.f) { v.on = false; break; } o *= v.relGain; }
-            L[i] += o; R[i] += o; v.pos += v.step;
+            L[i] += o; R[i] += o; if (smooth) v.pos += v.step;
         }
     }
 }

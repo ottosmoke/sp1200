@@ -63,3 +63,11 @@ Not tested inside FL Studio itself yet - tell me what breaks.
 - Every chop now keeps its musical length: a one-beat chop stays one beat long at any project tempo (tested from 80 to 170 BPM).
 - Right after a tempo change the timing follows at once; the pitch is briefly shifted (tape style) for about a second until the new stretch is ready, then it snaps back to the original pitch.
 - Auto octave match is off by default. When it is on, it only switches to half or double speed when that is clearly better (more than about 28 % less stretching), so chops no longer jump to half-time while you move the tempo.
+
+## Closer to the real SP-1200 (v11)
+- Playback now works like the real machine when **Smooth playback is OFF**: a fixed 26.04 kHz DAC clock reads each sample address (truncated), holds it for one tick, then moves the address by the pitch ratio. Pitching up drops samples, pitching down repeats them, and nothing smooths the steps. Smooth ON is the softer, interpolated version.
+- Not yet matched to the real hardware (no measurements or schematics available to me yet): the exact input anti-aliasing filter, the per-output filters, the SSM2044 filter on outputs 1 and 2, converter non-linearity and the noise spectrum. See SP1200-measurement-kit.zip.
+
+
+## v12 - pitch steps from the service manual
+The manual explains how the SP-1200 changes pitch: a 7-bit pitch number is added into an accumulator every channel cycle, and the sample address advances by 1 (or 2) plus the carry. So with "Smooth playback" OFF, the playback speed is now rounded to multiples of 1/128 and read drop-sample, as on the machine. With Smooth ON nothing changes. The new real filters from the manual are in the SP Master plugin, not in the chopper.

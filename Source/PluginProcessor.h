@@ -94,7 +94,8 @@ private:
     {
         bool on = false, rel = false, useStr = false;
         int pad = 0, stem = 0;
-        double pos = 0, end = 0, step = 0, srcScale = 1;
+        double pos = 0, end = 0, step = 0, srcScale = 1, rateT = 1, tph = 1;   // rateT: address increment per 26.04 kHz DAC tick; tph: DAC tick phase
+        float held = 0.f;
         float gain = 1, env = 1, noiseAmp = 0, dcoef = 1, relGain = 1, relStep = 0, atk = 1, atkStep = 0;
         juce::uint32 age = 0;
     };
